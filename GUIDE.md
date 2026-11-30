@@ -1,4 +1,4 @@
-# Feed Recovery: Scope and Build Guide (Python, v2)
+# Feed Recovery: Scope and Build Guide (Python, v2.3)
 
 A small, reliable market-data feed that targets three failures:
 messages get lost, a late joiner needs a snapshot, and a slow reader must not stall everyone else.
@@ -10,6 +10,7 @@ You deliver one implementation, one set of numbers from controlled runs, and one
 ## 1. Scope
 
 ### In scope
+
 - **Publisher**: one toy order book, sending one sequenced diff per tick over **unicast UDP**, one datagram per diff. It keeps a ring buffer of recent diffs for retransmit, serves snapshots, and takes a new epoch every time the process starts.
 - **Subscribers** (100): each keeps its own book and detects gaps and reordering. A small gap is fixed by retransmit; a gap that is too wide, or a new epoch, means taking a snapshot.
 - **Snapshot cache**: a separate process. It merges simultaneous requests into one upstream fetch, holds one snapshot for the publisher's *current* epoch, and serves it for a set time (the TTL).
@@ -19,6 +20,7 @@ You deliver one implementation, one set of numbers from controlled runs, and one
 - **Writeup**: one page.
 
 ### Out of scope (keep this list in the README and stick to it)
+
 - Matching engine, message bus or broker, chaos framework, ITCH parser
 - **Multicast**, multiple hosts, publisher failover, persistence, TLS or auth
 - Any link to the crypto dashboard, any UI, Docker or k8s
@@ -29,12 +31,29 @@ You deliver one implementation, one set of numbers from controlled runs, and one
 ## 2. Feed source: synthetic, seeded
 
 Every measured run uses a **seeded generator**:
+
 - A fixed mid price, with a grid of **1,000 price levels per side** created at startup.
 - Each tick changes 1–10 levels, **only within the top 20 levels per side**. The deep levels never change after startup. That keeps the snapshot realistically large, and it gives the corruption test somewhere to hide (trap 7).
 - The same seed gives the same book, so a failed run replays exactly.
 
+**Generator rules** (`FeedGenerator(seed, *, depth=1000, top=20)`; `depth` and `top` are keyword-only):
+
+- **Own random source.** Each generator owns a `random.Random(seed)` instance. Never use the module-level `random` functions or a generator shared between instances (for example a `ClassVar`): other code, or another generator, would advance or reset its sequence.
+- **Replay holds on one CPython version.** Python guarantees only that `random()` repeats its sequence across versions for the same seed; `randint`, `choice` and `sample` may change. Record the CPython version with every run (§11).
+- **Fixed center.** `mid = int(depth * math.e)`, set once in `__init__` and never moved. The factor `e` has no market meaning: it is a multiplier above 2 that keeps the lowest bid, `mid - depth`, positive for any `depth >= 1`. `mid` is the grid's center, not the market mid between best bid and best ask, which moves as levels are deleted.
+- **Grid.** Distance `d` runs from 1 to `depth`. The bid is at `mid - d` and the ask at `mid + d`, so no level sits at `mid` and every bid is below every ask. "Top 20" means distances 1 to `top`, whether or not those levels currently hold quantity.
+- **`seed_book(book)`** fills the caller's empty `OrderBook` through `set_level`, with quantities from 1 to `MAX_QTY` (1,000), and returns `None`. The generator never stores a book.
+- **`next_diff()`** returns a `Diff` of 1 to `min(MAX_CHANGES, 2 * top)` **distinct** levels (1 to 10 at the default `top`), each within distances 1 to `top`, with `new_qty` from 0 to `MAX_QTY`. A diff never names the same level twice. It does not apply the diff; the caller does. It carries no epoch or seq (§5).
+- **Known limitation.** With quantities uniform over 0 to 1,000, about 1 change in 1,000 is a delete, so the book stays nearly full and a delete of an already-missing level almost never comes from the generator. The M0 unit tests cover every `set_level` case directly.
+
 **Do not plug a live exchange feed into the measured path.** Its own gaps, reconnects, and changing message rate would blur your recovery numbers.
-**Optional, after M10:** record a real L2 depth stream once, replay it at a fixed tick rate, and convert decimal prices and quantities to integer ticks when loading.
+
+**Optional, after M10** (none of these change the recovery measurements):
+
+- Record a real L2 depth stream once, replay it at a fixed tick rate, and convert decimal prices and quantities to integer ticks when loading.
+- **A more realistic generator**: deletes at a realistic rate, and quantities that depend on distance from `mid`. Measured books often have average quantity peaking a few levels away from the best price rather than growing with distance (Bouchaud, Mézard and Potters, 2002, on Paris Bourse stocks). Quantities stay positive integers from the generator's own `random.Random`, so message and snapshot sizes do not change.
+- **A moving price**: the grid and the top-20 window follow a changing center. This replaces the fixed-mid rule above, breaks the deep-level test, and removes the guarantee that deep levels stay untouched, which trap 7 depends on. Runs must stay repeatable from the seed.
+- A matching engine stays out of scope (§1) for all three.
 
 ---
 
@@ -52,6 +71,7 @@ Every measured run uses a **seeded generator**:
 - **Multicast is out of scope.** Unicast to 100 addresses exercises the same protocol.
 
 ### Where a slow reader can and cannot stall things
+
 - **On the UDP stream, it cannot.** `sendto` never waits for the reader. If a subscriber stops reading, its kernel buffer fills and the kernel drops its datagrams, so the other 99 are unaffected **by construction**. Even a naive fan-out loop with a queue per subscriber never fills those queues: the code draining each queue is a `sendto`, and that call never blocks on the reader. In the writeup, the healthy 99's live-stream p99 during a stuck stream reader is a **control** that confirms this. It is not a result, and no queue earns credit for it.
 - **On the TCP recovery path, it can.** The snapcache sends one finished snapshot to every client waiting for it. If that broadcast awaits each client's `drain()` in turn, one client that has stopped reading holds back the snapshot for every other client in a restart storm. This is the slow-consumer problem of a reliable bus, at the layer where it actually happens. The broken version and its fix are in M7.
 
@@ -74,7 +94,8 @@ Every measured run uses a **seeded generator**:
 ```
 feed-recovery/
   feed/
-    book.py       # generator, apply, incremental hash
+    book.py       # Side, LevelChange, Diff, OrderBook: apply, incremental hash
+    gen.py        # seeded FeedGenerator; imports book.py, never the other way round
     wire.py       # struct codecs
     pub.py        # tick loop, ring, UDP fan-out, control/retransmit/snapshot servers
     sub.py        # pure state machine + asyncio I/O shell
@@ -86,23 +107,40 @@ feed-recovery/
   cmd/            # publisher, subfleet, snapcache, checker, harness
   tests/
   results/<date>-<host>/
+  GUIDE.md
+  ARCHITECTURE.md # open design questions and milestone status only
   WRITEUP.md
 ```
 
-Run the 100 subscribers as asyncio tasks spread over **about 4 `subfleet` processes**, so that one garbage-collector pause doesn't move every subscriber's tail at once.
+Run the 100 subscribers as asyncio tasks spread over **about 4** `subfleet` **processes**, so that one garbage-collector pause doesn't move every subscriber's tail at once.
 
 ---
 
 ## 5. Fixed design choices
 
 - **Book**: integer prices (in ticks) and integer quantities. **No floats.**
+- **Sides**: `Side(IntEnum)` with `BID = 0` and `ASK = 1`, packed as `B`, plus module-level aliases `BID` and `ASK`. Not `bool`: it saves no bytes, `True` is unclear at a call site, and `?` packing turns any truthy value into 1.
 - **Diffs set absolute values**: `(side, price, new_qty)`, where `qty = 0` deletes the level. Applying the same diff twice is harmless; applying an older diff after a newer one is still wrong.
+- **Diff types** (`@dataclass(frozen=True, slots=True)`): `LevelChange(side: Side, price: int, new_qty: int)` and `Diff(changes: tuple[LevelChange, ...])`. `frozen` only blocks assigning to fields (it is shallow), so `changes` is a tuple, not a list: a list inside a frozen dataclass can still be appended to. A `Diff` holds only market changes; the publisher adds `epoch`, `seq` and `sched_ns` when it encodes the datagram (§6). `apply(diff)` calls `set_level` for each change in order.
 - **Every tick sends a datagram**, even when the diff is empty, so ticks double as heartbeats.
 - **Epoch** = the publisher's start time in nanoseconds. It only increases across restarts. Sequence numbers start again at 1 in each epoch.
-- **Incremental book hash**: `H = Σ h(side, price, qty) mod 2^64`, where `h` is an 8-byte `blake2b` of the packed level. On each change, subtract the old level's `h` and add the new one. This costs O(number of changes) per tick and needs no sorting. Rehashing 2,000 levels every tick in 25 subscribers per process would not fit in 10 ms. Compute the full hash only when you apply a snapshot, and test that it equals the incremental hash.
-- **One choke point.** The book has a single `set_level(side, price, qty)` that updates the stored level and the running hash together. Nothing else touches level storage, and snapshot loading, diff apply, and the ghost-level injection all go through it. There must be **no `await` inside it**: in asyncio, two statements with no `await` between them can't be interleaved. If you use real threads or the free-threaded build, this needs a lock. Snapshot copies and report reads happen between ticks, so they never see a half-updated book.
+- **Incremental book hash**: `H = Σ h(side, price, qty) mod 2^64`, where `h` is an 8-byte `blake2b` digest of active book state `(side, price, qty)` packed with a pre-compiled `struct.Struct('<Bqq')`. **Never hash the incoming diff stream**, so snapshot-loaded books and diff-replayed books always converge to the exact same hash. On each change, wrap with `& 0xFFFFFFFFFFFFFFFF`: `(H - old_h + new_h) & 0xFFFFFFFFFFFFFFFF`. This costs O(number of changes) per tick and needs no sorting. Rehashing 2,000 levels every tick in 25 subscribers per process would not fit in 10 ms. Avoid full recomputes on the per-tick hot path; run a full recompute on snapshot load, every 100 ticks at runtime (the self-check below), and after every diff in M0 unit tests.
+- **One choke point.** The book has a single `set_level(side, price, qty)` that updates the stored level and the running hash together, handling all four cases cleanly:
+  - New level (`old_qty == 0`, `new_qty > 0`): insert the level, add `h(new)`.
+  - Updated level (`old_qty > 0`, `new_qty > 0`): if `old_qty == new_qty`, return early (strict no-op for idempotency); otherwise update the level, subtract `h(old)` and add `h(new)`.
+  - Deleted level (`old_qty > 0`, `new_qty == 0`): delete the level, subtract `h(old)`.
+  - Delete of a missing level (`old_qty == 0`, `new_qty == 0`): return early (strict no-op).
+
+  **Validate before any state changes.** `set_level` raises `ValueError`, with a separate message for each, for a side that is not a `Side` member or a plain `int` equal to one (rejecting `bool` and `float`, which compare equal to 0 or 1), and for a price or quantity that is not exactly an `int` or is negative. It computes both level hashes **before** writing `_levels`, so a value that `<Bqq` cannot pack (above `2^63 - 1`) raises `struct.error` with the book untouched; no explicit upper-bound check is needed, since no caller produces such values. `apply(diff)` checks every change before applying any, so a diff is applied whole or not at all. A rejected call must leave the levels and the hash untouched.
+
+  Do not make `set_level` branchless. On CPython 3.14, a toy benchmark (about 50% positive inputs) measured a conditional `blake2b` at 219 ns per item with branches against 467 ns branchless, because the branchless form hashes even when the result is discarded. This says nothing about compiled languages.
+
+  **Book type.** `OrderBook` is a `@dataclass(slots=True)` whose fields `_levels: dict[tuple[int, int], int]` and `hash: int` are declared with `field(..., init=False)` (`default_factory=dict` for `_levels`), so `OrderBook()` takes no arguments and nothing can be passed in that bypasses `set_level`. `slots` turns a typo such as `book.hsah = ...` into an `AttributeError`. `hash` is a plain public attribute: an integer is immutable, so reading it cannot change the book, and an accidental overwrite shows up in the full recompute. `full_hash()` recomputes from the stored levels, starting from 0, and changes nothing. Name it for what it does: a name like `get_hash` would suggest a cheap read.
+
+  Nothing else should touch level storage: funnel snapshot loading, diff apply, and ghost-level injection through `set_level`, and expose `_levels` externally only through a read-only `levels` property that returns `types.MappingProxyType(self._levels)`. The proxy does not copy the dictionary; the property has no setter, so `book.levels = ...` raises `AttributeError`, and writes through the proxy raise `TypeError`. Note that `MappingProxyType` only blocks accidental external writes through the public view. Python code can still mutate `_levels` directly, which is why the 100-tick full recompute and the M0 unit test exist to detect any bypass. There must be **no** `await` **inside** `set_level`: in asyncio, two statements with no `await` between them can't be interleaved. If you use real threads or the free-threaded build, this needs a lock. Snapshot copies and report reads happen between ticks, so they never see a half-updated book.
 - **Self-check.** Every 100 ticks each book does a full recompute and compares it with the running hash. A mismatch is counted as a book-integrity error, separate from a divergence from the publisher.
-- **Bucketed hash (optional extension to M8).** Split each side into 32 price-range buckets, keep a running hash per bucket (updated the same way: `H_b += h(new) - h(old)`), and define the top hash as the combination of the 64 bucket hashes. Reports still carry only the 8-byte top hash. On a mismatch, the checker requests that subscriber's 64 bucket hashes and compares them with the publisher's, so the alert names the price range that differs ("bid levels 4,500–4,531") instead of just "book differs". Going further, a tree of buckets (Merkle-style) narrows it to a single price.
+- **Zero-reserialization ring buffer (`pub.py`).** Pack each tick's UDP Diff datagram once into immutable `bytes` and store that reference in a fixed-size circular array (`seq % ring_depth`), rather than raw diff objects or padded `bytearray` strides. Because `ResendResp` embeds raw self-delimiting Diff datagrams inside one outer TCP frame (see §6), `ResendReq` responses stream those exact pre-packed bytes unchanged without re-encoding. After the ring wraps, slot `seq % ring_depth` holds a newer diff, so the lookup checks the seq stored with each slot and answers `GONE` when it does not match the requested seq.
+- **Bucketed hash / IBLT (optional extension to M8).** Split each side into 32 price-range buckets, keep a running hash per bucket (updated the same way: `H_b = (H_b + h(new) - h(old)) & 0xFFFFFFFFFFFFFFFF`), and define the top hash as the combination of the 64 bucket hashes. Reports still carry only the 8-byte top hash. On a mismatch, the checker requests that subscriber's 64 bucket hashes and compares them with the publisher's, so the alert names the price range that differs ("bid levels 4,500–4,531") instead of just "book differs". Going further, a Merkle tree of buckets or an Invertible Bloom Lookup Table (IBLT) can narrow divergence to exact price levels without sending the full book. However, an IBLT fails to decode if the number of differing levels exceeds its capacity, so it must fall back to bucketed/Merkle comparison or a full snapshot diff when peeling fails. Bucket hashes and IBLTs from the publisher and a subscriber are compared only at the same seq; data from different seqs differ legitimately. Plain Bloom filters are not used on the hot path because false positives break exact-match verification.
 - **Keep the hash out of the wire format.** Detecting divergence stays the checker's job.
 - **Snapshots** are copied synchronously between ticks, inside the publisher's event loop, so they always match an exact seq.
 
@@ -129,16 +167,20 @@ Run the 100 subscribers as asyncio tasks spread over **about 4 `subfleet` proces
 Little-endian. Build each layout once with `struct.Struct('<...')`.
 
 **UDP datagram** (no length prefix; the datagram boundary is the frame):
+
 ```
 Diff       = type:u8 epoch:u64 seq:u64 sched_ns:i64 n:u16 { side:u8 price:i64 qty:i64 } * n
 ```
 
-**TCP frames** (`frame = len:u32 | type:u8 | body`):
+Each Diff is self-delimiting: `27 + 17 * n` bytes (type 1 + epoch 8 + seq 8 + sched_ns 8 + n 2, plus n entries of side 1 + price 8 + qty 8).
+
+**TCP frames** (`frame = len:u32 | type:u8 | body`, where `len` is the byte length of type + body):
+
 ```
 Subscribe  = udp_port:u16
 Hello      = epoch:u64 head_seq:u64
 ResendReq  = epoch:u64 from:u64 to:u64
-ResendResp = status:u8 (OK | GONE | WRONG_EPOCH) count:u32, then `count` Diff frames
+ResendResp = status:u8 (OK | GONE | WRONG_EPOCH) count:u32, then `count` raw Diff datagrams (concatenated, no per-diff len prefix)
 SnapReq    = min_epoch:u64          # highest epoch this client has seen on the stream, else 0
 Snapshot   = epoch:u64 seq:u64 n:u32 { side:u8 price:i64 qty:i64 } * n
 Report     = fleet_id:u16 ts_ns:i64 k:u16 { sub_id:u16 state:u8 epoch:u64 seq:u64 hash:u64 } * k
@@ -146,35 +188,38 @@ PubReport  = ts_ns:i64 epoch:u64 seq:u64 hash:u64
 Cut        = reason:u8
 ```
 
+Because `ResendResp` carries the total byte length in its outer TCP `len:u32` header and each embedded Diff is self-delimiting (`27 + 17 * n` bytes), the publisher stores raw UDP Diff bytes in the ring buffer and writes them directly into `ResendResp` with zero re-serialization. The decoder reads `count` sequential Diff payloads and verifies that the cursor lands on the exact end of the outer TCP frame.
+
 `sched_ns` is the time the tick **was scheduled** to fire. A stalled publisher therefore shows up in the latency numbers instead of being hidden (coordinated omission).
 
 ---
 
 ## 7. Subscriber state machine
 
-Write it as a **pure function**, `step(state, event) -> (state, actions)`, that touches no sockets and no clock.
+Write it as a **pure, synchronous function** (Sans-I/O), `step(state, event) -> (state, actions)`, with zero `await` expressions, no sockets, and no clock. Restrict all `await` yields strictly to the outer asyncio I/O shell loop so every state transition is atomic on single-threaded asyncio without locks.
 
 State carried: `epoch`, `expected` (the next seq to apply), `pending: dict[seq → diff]`, `outstanding_resend` (at most one), and `retries`.
 
-**`advance()`**, called after anything is added to `pending`:
+`advance()`, called after anything is added to `pending` (also strictly synchronous, zero `await`):
+
 1. While `expected` is in `pending`: apply that diff, then `expected += 1`.
 2. If `pending` is empty, go to **LIVE**.
 3. Otherwise there is a hole. If `max(pending) - expected > MaxGap`, request a snapshot and go to **SYNCING**.
 4. Otherwise, if no resend is outstanding, request a resend of `[expected, min(pending) - 1]` and go to **RECOVERING**.
 
-| State | Event | Action → next state |
-|---|---|---|
-| INIT | start | `SnapReq(min_epoch = highest seen or 0)` → SYNCING |
-| SYNCING | Diff | add to `pending`, keyed by (epoch, seq) |
-| SYNCING | Snapshot (E, S) | if `pending` has an epoch > E: discard the snapshot and request again with `min_epoch` set. Otherwise adopt E, load the book, set `expected = S+1`, drop pending ≤ S, then `advance()` |
-| LIVE | Diff with a newer epoch | add to `pending`, `SnapReq(min_epoch = new)` → SYNCING |
-| LIVE | seq < expected | duplicate → drop it |
-| LIVE | seq == expected | apply it, `expected += 1` |
-| LIVE | seq > expected | add to `pending`, `advance()` |
-| RECOVERING | Diff (same epoch) | drop it if seq < expected; otherwise add to `pending` and `advance()`. **A late live datagram can fill the hole before the resend arrives.** |
-| RECOVERING | ResendResp OK | add its diffs ≥ expected to `pending`, clear `outstanding_resend`, `advance()`. **Go LIVE only once `pending` has drained, meaning everything is contiguous.** |
-| RECOVERING | GONE / WRONG_EPOCH / timeout | retry once, then snapshot → SYNCING |
-| any | control session closed, or 3 ticks of silence | → INIT |
+| State      | Event                                         | Action → next state                                                                                                                                                                    |
+| ---------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| INIT       | start                                         | `SnapReq(min_epoch = highest seen or 0)` → SYNCING                                                                                                                                     |
+| SYNCING    | Diff                                          | add to `pending`, keyed by (epoch, seq)                                                                                                                                                |
+| SYNCING    | Snapshot (E, S)                               | if `pending` has an epoch > E: discard the snapshot and request again with `min_epoch` set. Otherwise adopt E, replace the book with the snapshot's levels (levels the snapshot lacks must not survive), set `expected = S+1`, drop pending ≤ S, then `advance()` |
+| LIVE       | Diff with a newer epoch                       | add to `pending`, `SnapReq(min_epoch = new)` → SYNCING                                                                                                                                 |
+| LIVE       | seq < expected                                | duplicate → drop it                                                                                                                                                                    |
+| LIVE       | seq == expected                               | apply it, `expected += 1`                                                                                                                                                              |
+| LIVE       | seq > expected                                | add to `pending`, `advance()`                                                                                                                                                          |
+| RECOVERING | Diff (same epoch)                             | drop it if seq < expected; otherwise add to `pending` and `advance()`. **A late live datagram can fill the hole before the resend arrives.**                                           |
+| RECOVERING | ResendResp OK                                 | add its diffs ≥ expected to `pending`, clear `outstanding_resend`, `advance()`. **Go LIVE only once** `pending` **has drained, meaning everything is contiguous.**                     |
+| RECOVERING | GONE / WRONG_EPOCH / timeout                  | retry once, then snapshot → SYNCING                                                                                                                                                    |
+| any        | control session closed, or 3 ticks of silence | → INIT                                                                                                                                                                                 |
 
 A resend response that arrives after a live datagram has already filled the hole contains only duplicates. They are dropped; that is expected.
 
@@ -198,8 +243,8 @@ A resend response that arrives after a live datagram has already filled the hole
 
 | # | Build | Done when |
 |---|---|---|
-| M0 | `book`: generator, apply, incremental hash | After 100k diffs, the incremental hash equals a full recompute at every step |
-| M1 | `wire` codecs | Round-trip tests pass. Hypothesis property tests on every decoder pass. Truncated input, oversized input, and a wrong `count` raise clean errors. The encoder rejects datagrams over 1,200 bytes |
+| M0 | `book`: generator, apply, incremental hash | After 100k diffs, the incremental hash equals a full recompute at every step; same-seed determinism and different-seed divergence tests pass; direct external writes via the read-only view raise `TypeError`, and a test mutating `_levels` directly is caught by full recompute |
+| M1 | `wire` codecs | Round-trip tests pass. Hypothesis property tests on every decoder pass. Truncated input, oversized input, trailing bytes, and a wrong `count` raise clean errors. The encoder rejects datagrams over 1,200 bytes |
 | M2 | Publisher + 1 subscriber: control session + UDP stream, no faults | Hashes match for a 60 s run |
 | M3 | Checker + per-tick reports; scale to 100 subscribers | Baseline run: every subscriber is consistent every tick. Save the baseline latency histogram. Unplanned gaps (any not caused by the dropper) = 0 |
 | M4 | Dropper (drop / reorder / dup), `pending` buffer, ring, retransmit | 1% random loss, a 50-datagram burst, and reorder-by-one all recover **without any snapshot**. A test shows a late live datagram filling a hole before its resend lands |
@@ -250,11 +295,11 @@ Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
 
 ## 12. Traps
 
-1. **The built-in `hash()` is randomized for each process.** Use `blake2b`.
+1. **The built-in** `hash()` **is randomized for each process.** Use `blake2b`.
 2. **TTL, MaxGap, and ring depth are linked.** A snapshot up to TTL old leaves a gap of up to TTL / tick diffs. If MaxGap is below that, the subscriber asks for another snapshot. If the ring is shallower than MaxGap, the resend comes back GONE and the subscriber again asks for a snapshot. Both are loops, so `config.py` refuses to start rather than let you find them in the data.
 3. **The retransmit server gets stampeded next.** After a restart, 100 clients each ask for up to about 200 diffs at once. Measure it.
 4. **The cache must not serve a dead epoch.** Clients that saw the restart as silence send `min_epoch = 0` and might get the old snapshot if the cache hasn't noticed the dropped session yet. The state machine recovers (newer epoch on the stream → snapshot again with `min_epoch`). Count how often this race happens instead of hiding it.
-5. **`writer.write()` never blocks.** It buffers in memory without limit until `await drain()`. Set `transport.set_write_buffer_limits(...)` on the recovery path so that backpressure actually reaches your code.
+5. `writer.write()` **never blocks.** It buffers in memory without limit until `await drain()`. Set `transport.set_write_buffer_limits(...)` on the recovery path so that backpressure actually reaches your code.
 6. **Loopback TCP buffers are megabytes.** A stuck recovery client blocks `drain()` only if the snapshot is larger than both kernel buffers plus the write-buffer high mark combined. The small buffers and the 1,000-level book are a deliberate scale-down; list them under threats to validity. They are not needed on the UDP stream.
 7. **Corruption can heal itself.** Absolute diffs overwrite a damaged level the next time that level changes. Put the ghost level deep in the book (beyond the top 20), where diffs never reach.
 8. **Reconnect jitter hides the storm.** Leave it out of the measured run, and mention it in the writeup as a second defence.
@@ -262,8 +307,8 @@ Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
 10. **One event loop and one garbage collector per process.** That is why the fleet is split into 4 processes.
 11. **UDP reorders and duplicates datagrams.** It rarely does so on loopback, so inject both. Without injection, the `pending` buffer and duplicate handling never run.
 12. **A stuck reader must *stop reading***, for example by waiting on an `asyncio.Event`. A task that busy-loops blocks its whole event loop, which is a different failure.
-14. **A running hash is only as good as its choke point.** If any code path changes a level without going through `set_level`, the hash describes the old book and the checker sees a match on a wrong book. Order doesn't matter (hash first or level first fails the same way); funnelling every change through one method does. The M0 test and the 100-tick self-check both exist to catch this.
 13. **Subscriber receive buffers can overflow.** A garbage-collection pause in a subfleet can cause real kernel drops. That is why you count unplanned loss.
+14. **A running hash is only as good as its choke point.** If any code path changes a level without going through `set_level`, the hash describes the old book and the checker sees a match on a wrong book. Order doesn't matter (hash first or level first fails the same way); funnelling every change through one method does. `MappingProxyType` blocks accidental external writes through the public view, while the M0 test and the 100-tick full recompute catch any direct bypass on `_levels`.
 
 ---
 
@@ -284,7 +329,7 @@ Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
 
 ## 14. Tests that stay green
 
-- Unit: book (including incremental vs full hash, and a test that fails if anything other than `set_level` writes level storage), codecs, histogram, config invariants. If you build buckets: after a ghost-level injection, the differing bucket reported is the one containing the ghost price.
+- Unit: book (including incremental vs full hash, same-seed determinism, different-seed divergence, read-only view `TypeError`, a test that fails if anything other than `set_level` writes `_levels`, and out-of-range side, price and quantity leaving the book unchanged), generator (every diff has 1–10 distinct levels within distances 1 to `top`), codecs, histogram, config invariants. If you build buckets: after a ghost-level injection, the differing bucket reported is the one containing the ghost price.
 - Hypothesis property tests: decoders, plus random event streams fed to `step()`. **Property:** with any interleaving of drop, reorder, dup, and resend, a subscriber that reaches LIVE has a hash equal to the publisher's at that seq.
 - Scripted state-machine cases: gap, dup, reorder that fills a hole, resend after the hole was already filled, epoch change during RECOVERING, GONE, timeout, snapshot older than the buffered epoch, control session lost during SYNCING.
 - Cache: merging of simultaneous requests, invalidation on session loss, `min_epoch` floor, broadcast with one stuck client.
@@ -294,7 +339,30 @@ Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
 
 ---
 
+## Changes from v2.2 (v2.3)
+
+- Moved every settled decision from `ARCHITECTURE.md` into the guide; that file now holds only open questions and milestone status (§4).
+- §2: generator rules (own `random.Random`, replay tied to one CPython version, `mid = int(depth * math.e)`, the grid, `seed_book` and `next_diff` contracts, **distinct levels per diff**, the rare-delete limitation) and the optional post-M10 realism items (realistic quantities and delete rate, moving price).
+- §4: the generator moved to `feed/gen.py`, which imports `feed/book.py`; the book never imports the generator, so subscribers, codecs and the checker load no simulation code.
+- §5: `Side(IntEnum)` over `bool`; frozen `LevelChange` and `Diff` types with a tuple of changes and no epoch or seq; `set_level` type-checks side, price and quantity (rejecting `bool` and `float`) and computes both hashes before writing, so oversized values fail with the book untouched; `apply` validates the whole diff before applying any change; branchless `set_level` rejected with the benchmark; `OrderBook` dataclass fields with `init=False`, plain public `hash`, and the `levels` property; ring lookup checks the stored seq; bucket and IBLT comparisons only at the same seq.
+- §7: a snapshot replaces the book, so levels missing from it do not survive.
+- §14: unit tests for out-of-range input and for the generator's diff shape.
+
+## Changes from v2.1 (v2.2)
+
+- Clarified that `MappingProxyType` only blocks writes through the public view; direct `_levels` mutation is caught by the M0 test and the 100-tick full recompute (§5, §9, §12 trap 14, §14).
+- Resolved the full-recompute wording conflict in §5: it runs on snapshot load, every 100 ticks at runtime, and after every diff in M0 tests, never on the per-tick hot path.
+- Added the IBLT capacity/peeling-failure fallback requirement (bucketed/Merkle or full snapshot diff) in §5.
+- Defined the exact wire boundary for `ResendResp` in §6: `count` concatenated raw self-delimiting UDP Diff datagrams (`27 + 17 * n` bytes each, no per-diff length prefix) inside one outer TCP `len:u32` frame, confirming ring-buffer bytes can be sent unchanged.
+
+## Changes from v2 (v2.1)
+
+- Folded in the CPython implementation micro-decisions: active-state hashing with a pre-compiled `struct.Struct('<Bqq')`, `& 0xFFFFFFFFFFFFFFFF` wrapping, and the `old_qty == new_qty` no-op (§5); read-only `MappingProxyType` choke-point enforcement and explicit 4-case `set_level` rules (§5, §9); pre-serialized immutable `bytes` in the publisher ring buffer (§5); and an explicit zero-`await` Sans-I/O boundary for `step()` and `advance()` (§7).
+- Noted IBLT alongside bucketed/Merkle hashing as an optional M8 divergence-localization extension, and why plain Bloom filters stay off the hot path.
+- Added `ARCHITECTURE.md` to the repo layout (§4) and fixed the swapped numbering of traps 13 and 14 (§12).
+
 ## Changes from v1
+
 - The diff stream moved from TCP to unicast UDP. Loss is injected by leaving out whole datagrams; reordering and duplication are added.
 - The slow-reader stall moved to the TCP recovery path (the snapcache broadcast). On UDP it can't happen, so the live-stream p99 became a control.
 - Cache: invalidated when the publisher session drops; stores one snapshot for the current epoch; uses a `min_epoch` floor instead of matching the client's old epoch.
