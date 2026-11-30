@@ -1,7 +1,7 @@
 import pytest
 
-from feed.book import ASK, OrderBook
-from feed.gen import MAX_CHANGES, MAX_QTY, FeedGenerator
+from feed.book import ASK, MAX_CHANGES, MAX_QTY, OrderBook
+from feed.gen import FeedGenerator
 
 
 def _run(seed: int, diffs: int) -> int:
