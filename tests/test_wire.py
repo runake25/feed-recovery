@@ -63,8 +63,12 @@ def test_encoded_bytes_are_fixed() -> None:
         "0100000000000000"  # seq = 1
         "fbffffffffffffff"  # sched_ns = -5 (i64)
         "0200"  # n = 2
-        "00" "9411000000000000" "0700000000000000"  # BID 4500 qty 7
-        "01" "9511000000000000" "0000000000000000"  # ASK 4501 qty 0 (delete)
+        "00"
+        "9411000000000000"
+        "0700000000000000"  # BID 4500 qty 7
+        "01"
+        "9511000000000000"
+        "0000000000000000"  # ASK 4501 qty 0 (delete)
     )
     assert valid_buf() == expected
 
@@ -108,6 +112,11 @@ def test_largest_legal_datagram_round_trips() -> None:
 def test_encoder_rejects_over_1200_bytes() -> None:
     with pytest.raises(WireError):
         encode_diff(1, 1, 0, make_diff(70))  # 1217 bytes
+
+
+def test_encoder_rejects_count_beyond_u16_cleanly() -> None:
+    with pytest.raises(WireError):  # not struct.error from the n:u16 field
+        encode_diff(1, 1, 0, make_diff(70_000))
 
 
 def test_decoder_rejects_over_1200_bytes() -> None:

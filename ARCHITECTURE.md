@@ -12,7 +12,8 @@
 
 ## Milestone status
 
-| Milestone | Status (2026-11-30) |
+| Milestone | Status (2026-12-01) |
 |---|---|
 | M0 | **Done.** `feed/book.py` and `feed/gen.py`; 24 tests pass (`tests/test_book.py`, `tests/test_gen.py`), with the 100k-diff test at 3.27 s; `mypy --strict` and `ruff check .` are clean |
-| M1 to M10 | Not started |
+| M1 | **In progress.** `feed/wire.py`: the UDP `Diff` datagram is done. Encode checks the size from `n` before packing; decode raises `WireError` for every malformed input (oversized, truncated, trailing bytes, wrong count, wrong type, bad side, negative price or quantity). 30 tests in `tests/test_wire.py`, including Hypothesis round-trip and fuzz. Measured on the generator stream (CPython 3.14, WSL2): encode ~0.4 µs, decode ~1.7 µs per datagram; `LevelChange`, `Diff` and `DiffMsg` stay frozen (un-freezing measured 1.1 µs, kept GUIDE §5 as is). TCP frames (length prefix, the fixed-size messages, `Snapshot`, `Report`, `ResendResp`) not started |
+| M2 to M10 | Not started |
