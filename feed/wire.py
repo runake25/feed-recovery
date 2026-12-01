@@ -78,9 +78,9 @@ def decode_diff(msg: bytes) -> DiffMsg:
             raise WireError(f"Invalid price: {price}")
         if new_qty < 0:
             raise WireError(f"Invalid new quantity: {new_qty}")
-        out.append(LevelChange(side=SIDES[side], price=price, new_qty=new_qty))
+        out.append(LevelChange(SIDES[side], price, new_qty))
 
-    return DiffMsg(epoch=epoch, seq=seq, sched_ns=sched_ns, diff=Diff(tuple(out)))
+    return DiffMsg(epoch, seq, sched_ns, Diff(tuple(out)))
 
 
 if __name__ == "__main__":
