@@ -38,6 +38,19 @@ class MsgType(IntEnum):
     CUT = 10
 
 
+"""
+Subscribe  = udp_port:u16
+Hello      = epoch:u64 head_seq:u64
+ResendReq  = epoch:u64 from:u64 to:u64
+ResendResp = status:u8 (OK | GONE | WRONG_EPOCH) count:u32, then `count` raw Diff datagrams (concatenated, no per-diff len prefix)
+SnapReq    = min_epoch:u64          # highest epoch this client has seen on the stream, else 0
+Snapshot   = epoch:u64 seq:u64 n:u32 { side:u8 price:i64 qty:i64 } * n
+Report     = fleet_id:u16 ts_ns:i64 k:u16 { sub_id:u16 state:u8 epoch:u64 seq:u64 hash:u64 } * k
+PubReport  = ts_ns:i64 epoch:u64 seq:u64 hash:u64
+Cut        = reason:u8
+"""
+
+
 # the format of the header message is:
 # 1 byte: message type
 # 8 bytes: epoch
@@ -46,6 +59,28 @@ class MsgType(IntEnum):
 # 2 bytes: number of changes
 DIFF_HEADER: Final = struct.Struct("<BQQqH")
 HELLO: Final = struct.Struct("<BQQ")  # 8 bytes: epoch, 8 bytes: sequence number
+SUBSCRIBE: Final = struct.Struct("<BI")  # 1 byte: message type, 2 bytes: UDP port
+RESEND_REQ: Final = struct.Struct(
+    "<BQQQ"
+)  # 1 byte: message type, 8 bytes: epoch, 8 bytes: to, 8 bytes: from
+RESEND_RESP: Final = struct.Struct(
+    "<BBI"
+)  # 1 byte: message type, 1 byte: status, 4 bytes: count
+SNAP_REQ: Final = struct.Struct("<BQ")  # 1 byte: message type, 8 bytes: min_epoch
+SNAPSHOT: Final = struct.Struct(
+    "<BQQI"
+)  # 1 byte: message type, 8 bytes: epoch, 8 bytes: sequence number, 4 bytes: number of levels
+REPORT: Final = struct.Struct(
+    "<BQI"
+)  # 1 byte: message type, 8 bytes: fleet_id, 8 bytes: timestamp in nanoseconds, 2 bytes: number of subscribers
+PUB_REPORT: Final = struct.Struct(
+    "<QBQQ"
+)  # 1 byte: message type, 8 bytes: timestamp in nanoseconds, 8 bytes: epoch, 8 bytes: sequence number, 8 bytes: hash
+CUT: Final = struct.Struct("<B")  # 1 byte: message type, 1 byte: reason
+
+REPORT_ENTRY: Final = struct.Struct(
+    "<BIQQQ"
+)  # 1 byte: message type, 8 bytes: subscriber ID, 1 byte: state, 8 bytes: epoch, 8 bytes: sequence number, 8 bytes: hash
 
 # the format of the entry message is:
 # 1 byte: side
@@ -53,7 +88,7 @@ HELLO: Final = struct.Struct("<BQQ")  # 8 bytes: epoch, 8 bytes: sequence number
 # 8 bytes: quantity
 ENTRY: Final = struct.Struct("<Bqq")
 
-FRAME_LENGTH: Final = struct.Struct("<I")  # 4 bytes: frame length
+FRAME_LENGTH: Final = struct.Struct("<H")  # 4 bytes: frame length
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,13 +205,17 @@ class SubscribeMsg:
 
 
 def encode_subscribe(udp_port: int) -> bytes:
-    raise NotImplementedError
+    return _frame(SUBSCRIBE.pack(MsgType.SUBSCRIBE, udp_port))
 
 
 def decode_subscribe(buf: bytes) -> SubscribeMsg:
-    # checks: exact size, type
-    # open question: is udp_port 0 a valid port to send diffs to?
-    raise NotImplementedError
+    size = len(buf)
+    if size != SUBSCRIBE.size:
+        raise WireError(f"Subscribe: {size} bytes, expected {SUBSCRIBE.size} bytes")
+    msg_type, udp_port = SUBSCRIBE.unpack_from(buf)
+    if msg_type != MsgType.SUBSCRIBE:
+        raise WireError(f"Subscribe: type {msg_type}, expected {MsgType.SUBSCRIBE}")
+    return SubscribeMsg(udp_port)
 
 
 # ---------------------------------------------------------------------------
@@ -195,12 +234,20 @@ class ResendReqMsg:
 
 
 def encode_resend_req(epoch: int, first: int, last: int) -> bytes:
-    raise NotImplementedError
+    return _frame(RESEND_REQ.pack(MsgType.RESEND_REQ, epoch, first, last))
 
 
 def decode_resend_req(buf: bytes) -> ResendReqMsg:
     # checks: exact size, type, first <= last
-    raise NotImplementedError
+    size = len(buf)
+    if size != RESEND_REQ.size:
+        raise WireError(f"ResendReq: {size} bytes, expected {RESEND_REQ.size} bytes")
+    msg_type, epoch, first, last = RESEND_REQ.unpack_from(buf)
+    if msg_type != MsgType.RESEND_REQ:
+        raise WireError(f"ResendReq: type {msg_type}, expected {MsgType.RESEND_REQ}")
+    if first > last:
+        raise WireError(f"ResendReq: first > last ({first} > {last})")
+    return ResendReqMsg(epoch, first, last)
 
 
 # ---------------------------------------------------------------------------
@@ -217,12 +264,18 @@ class SnapReqMsg:
 
 
 def encode_snap_req(min_epoch: int) -> bytes:
-    raise NotImplementedError
+    return _frame(SNAP_REQ.pack(MsgType.SNAP_REQ, min_epoch))
 
 
 def decode_snap_req(buf: bytes) -> SnapReqMsg:
     # checks: exact size, type
-    raise NotImplementedError
+    size = len(buf)
+    if size != SNAP_REQ.size:
+        raise WireError(f"SnapReq: {size} bytes, expected {SNAP_REQ.size} bytes")
+    msg_type, min_epoch = SNAP_REQ.unpack_from(buf)
+    if msg_type != MsgType.SNAP_REQ:
+        raise WireError(f"SnapReq: type {msg_type}, expected {MsgType.SNAP_REQ}")
+    return SnapReqMsg(min_epoch)
 
 
 # ---------------------------------------------------------------------------
@@ -241,12 +294,18 @@ class PubReportMsg:
 
 
 def encode_pub_report(ts_ns: int, epoch: int, seq: int, hash: int) -> bytes:
-    raise NotImplementedError
+    return _frame(PUB_REPORT.pack(MsgType.PUB_REPORT, ts_ns, epoch, seq, hash))
 
 
 def decode_pub_report(buf: bytes) -> PubReportMsg:
     # checks: exact size, type
-    raise NotImplementedError
+    size = len(buf)
+    if size != PUB_REPORT.size:
+        raise WireError(f"PubReport: {size} bytes, expected {PUB_REPORT.size} bytes")
+    msg_type, ts_ns, epoch, seq, hash = PUB_REPORT.unpack_from(buf)
+    if msg_type != MsgType.PUB_REPORT:
+        raise WireError(f"PubReport: type {msg_type}, expected {MsgType.PUB_REPORT}")
+    return PubReportMsg(ts_ns, epoch, seq, hash)
 
 
 # ---------------------------------------------------------------------------
@@ -263,12 +322,18 @@ class CutMsg:
 
 
 def encode_cut(reason: int) -> bytes:
-    raise NotImplementedError
+    return _frame(CUT.pack(MsgType.CUT, reason))
 
 
 def decode_cut(buf: bytes) -> CutMsg:
     # checks: exact size, type
-    raise NotImplementedError
+    size = len(buf)
+    if size != CUT.size:
+        raise WireError(f"Cut: {size} bytes, expected {CUT.size} bytes")
+    msg_type, reason = CUT.unpack_from(buf)
+    if msg_type != MsgType.CUT:
+        raise WireError(f"Cut: type {msg_type}, expected {MsgType.CUT}")
+    return CutMsg(reason)
 
 
 # ---------------------------------------------------------------------------
@@ -333,13 +398,33 @@ class ReportMsg:
 
 def encode_report(fleet_id: int, ts_ns: int, subs: Sequence[SubReport]) -> bytes:
     # raise WireError if the payload would exceed MAX_FRAME
-    raise NotImplementedError
+    return _frame(REPORT.pack(MsgType.REPORT, fleet_id, ts_ns, len(subs))) + b"".join(
+        [
+            REPORT_ENTRY.pack(sub.sub_id, sub.state, sub.epoch, sub.seq, sub.hash)
+            for sub in subs
+        ]
+    )
 
 
 def decode_report(buf: bytes) -> ReportMsg:
     # checks: size >= header size, type, exact size header + 27k
     # per entry: state is a valid SubState (same trick as SIDES)
-    raise NotImplementedError
+    size = len(buf)
+    if size != REPORT.size:
+        raise WireError(f"Report: {size} bytes, expected {REPORT.size} bytes")
+    msg_type, fleet_id, ts_ns, k = REPORT.unpack_from(buf)
+    if msg_type != MsgType.REPORT:
+        raise WireError(f"Report: type {msg_type}, expected {MsgType.REPORT}")
+    expected = REPORT.size + REPORT_ENTRY.size * k
+    if size != expected:
+        raise WireError(f"Report: {size} bytes, expected {expected} for k={k}")
+    out: list[SubReport] = []
+    append = out.append
+    for sub_id, state, epoch, seq, hash in REPORT_ENTRY.iter_unpack(buf[REPORT.size :]):
+        if state > 3:
+            raise WireError(f"Report: invalid state {state}")
+        append(SubReport(sub_id, SubState(state), epoch, seq, hash))
+    return ReportMsg(fleet_id, ts_ns, tuple(out))
 
 
 # ---------------------------------------------------------------------------
@@ -359,12 +444,13 @@ class ResendRespMsg:
 
 
 def encode_resend_resp(status: ResendStatus, diffs: Sequence[bytes]) -> bytes:
-    
-    return _frame(RESEND_RESP.pack(MsgType.RESEND_RESP, status, n) + b"".join(diffs))
+
+    return _frame(RESEND_RESP.pack(MsgType.RESEND_RESP, status, len(diffs))) + b"".join(
+        diffs
+    )
     # diffs are already-encoded Diff datagrams from the ring
     # GONE / WRONG_EPOCH carry count 0
     # raise WireError if the payload would exceed MAX_FRAME
-    raise NotImplementedError
 
 
 def decode_resend_resp(buf: bytes) -> ResendRespMsg:
@@ -375,4 +461,17 @@ def decode_resend_resp(buf: bytes) -> ResendRespMsg:
     #   read n at cursor + 25, size = 27 + 17n, enough bytes left for it?
     #   decode_diff(buf[cursor : cursor + size]), cursor += size
     # after the loop the cursor must land exactly on len(buf)
-    raise NotImplementedError
+    size = len(buf)
+    if size != RESEND_RESP.size:
+        raise WireError(f"ResendResp: {size} bytes, expected {RESEND_RESP.size} bytes")
+    msg_type, status, count = RESEND_RESP.unpack_from(buf)
+    if msg_type != MsgType.RESEND_RESP:
+        raise WireError(f"ResendResp: type {msg_type}, expected {MsgType.RESEND_RESP}")
+    if status != ResendStatus.OK and count != 0:
+        raise WireError(f"ResendResp: status {status} requires count == 0")
+    expected = RESEND_RESP.size + diff_size * count
+    if size != expected:
+        raise WireError(
+            f"ResendResp: {size} bytes, expected {expected} for count={count}"
+        )
+    
