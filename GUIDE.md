@@ -1,4 +1,4 @@
-# Feed Recovery: Scope and Build Guide (Python, v2.4)
+# Feed Recovery: Scope and Build Guide (Python, v2.5)
 
 A small, reliable market-data feed that targets three failures:
 messages get lost, a late joiner needs a snapshot, and a slow reader must not stall everyone else.
@@ -97,6 +97,7 @@ feed-recovery/
     book.py       # Side, LevelChange, Diff, OrderBook: apply, incremental hash
     gen.py        # seeded FeedGenerator; imports book.py, never the other way round
     wire.py       # struct codecs
+    net.py        # read_frame: the one TCP frame reader
     pub.py        # tick loop, ring, UDP fan-out, control/retransmit/snapshot servers
     sub.py        # pure state machine + asyncio I/O shell
     cache.py      # snapcache
@@ -221,7 +222,9 @@ The layouts above say what the bytes are. This table says who sends each message
 
 ## 7. Subscriber state machine
 
-Write it as a **pure, synchronous function** (Sans-I/O), `step(state, event) -> (state, actions)`, with zero `await` expressions, no sockets, and no clock. Restrict all `await` yields strictly to the outer asyncio I/O shell loop so every state transition is atomic on single-threaded asyncio without locks.
+Write it as a **pure, synchronous function** (Sans-I/O), `step(sub, event) -> actions`, with zero `await` expressions, no sockets, and no clock. Restrict all `await` yields strictly to the outer asyncio I/O shell loop so every state transition is atomic on single-threaded asyncio without locks.
+
+"Pure" here means no I/O, no clock and no `await`: the same state and event always give the same result. It does **not** mean "never mutates". `step` changes `sub` and its book in place and returns only the actions. Returning a new state would copy a 2,000-level book on every datagram, about 100 copies a second for each of 25 books per process. Sans-I/O libraries such as `h11` mutate their state object in the same way.
 
 State carried: `epoch`, `expected` (the next seq to apply), `pending: dict[seq → diff]`, `outstanding_resend` (at most one), and `retries`.
 
@@ -281,6 +284,57 @@ A resend response that arrives after a live datagram has already filled the hole
 | M10 | Writeup | §13 |
 
 Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
+
+### M2: what you are building
+
+**In one sentence:** the publisher changes its book every 10 ms and sends each change as one UDP `Diff`; one subscriber gets a starting copy of the book, applies every `Diff`, and its book hash equals the publisher's at the same seq for 60 s.
+
+**Why M2 already needs a snapshot.** The generator fills 1,000 levels per side at startup, and the deep levels never change after that (§2). No `Diff` ever mentions them, so a subscriber that starts from an empty book and only applies diffs can never match. Only a `Snapshot` carries the whole book. (Letting the subscriber run its own `FeedGenerator` with the same seed only works if it joins at seq 0, and it ties the subscriber to the generator; rejected.) M2's snapshot server is the minimum: no `Semaphore(1)`, no 20 ms cost and no cache. M5 adds the cost and M6 the cache.
+
+**One run, step by step:**
+
+1. **Publisher starts.** It builds `Config` (which checks the invariants), sets `epoch = time.time_ns()`, seeds its book from the generator, sets `seq = 0`, opens the control and snapshot servers, and starts the tick loop. It ticks even with no subscribers.
+2. **Subscriber opens its UDP socket** on port 0, so the OS picks a free port, and reads back which port it got.
+3. **Subscriber connects to the control server** and sends `Subscribe(udp_port)`. The publisher adds `(host, udp_port)` to its send list and answers `Hello(epoch, head_seq)`. Diffs start arriving from the next tick.
+4. **`step(Start)`** returns "send a SnapReq" and moves the subscriber to SYNCING. Diffs that arrive while it waits are kept in `pending`.
+5. **The snapshot server** reads the `SnapReq`, copies the book with its `(epoch, seq)` with no `await` in between, sends the `Snapshot` and closes the connection.
+6. **`step(Snapshot S)`** builds a fresh book from the snapshot, sets `expected = S + 1`, drops pending diffs with seq ≤ S, and applies the rest in order. Pending is now empty → LIVE.
+7. **LIVE:** each `Diff` with `seq == expected` is applied. One run is thousands of repeats of this step.
+
+**Why Subscribe comes before SnapReq.** The publisher answers `Hello` at `head_seq` H, and every diff after H goes to the new address. The snapshot is taken later, at some S ≥ H, so every diff from S + 1 on is either in `pending` already or on its way. Ask for the snapshot first and the diffs sent between the snapshot and the `Subscribe` reach no one: a hole that M2 cannot fill.
+
+**Files and functions:**
+
+| File | Name | What it is for |
+|---|---|---|
+| `config.py` | `Config` (frozen dataclass) | Every §5 parameter in one place, with the "Start" column as defaults, plus host and ports. Tests build small configs from it |
+| `config.py` | `Config.__post_init__` → `ConfigError(ValueError)` | Refuses to build a config that breaks an invariant: `max_gap > ttl / tick`, `ring_depth >= 2 * max_gap`, `27 + 17 * max_diff_entries <= MAX_DATAGRAM`, tick > 0. The message names the broken rule. Checking at construction means an invalid config can't exist at all (trap 2) |
+| `net.py` | `read_frame(reader) -> bytes` | Reads one TCP frame: `readexactly(4)` → `frame_length()` → `readexactly(len)`, and returns the payload for a decoder. Both sides use it for every TCP message, so the framing rule from M1 lives in one place. A closed connection raises `asyncio.IncompleteReadError` |
+| `pub.py` | `Publisher` (class) | Holds the publisher's state: `config`, `epoch`, `seq`, `book`, `gen`, the set of subscriber addresses, the UDP transport, `missed_ticks`, and `checkpoints` |
+| `pub.py` | `Publisher.tick(sched_ns)` | One tick, synchronous: `gen.next_diff()` → `book.apply` → `seq += 1` → `encode_diff(epoch, seq, sched_ns, diff)` → `sendto` every subscriber. Every 100 seqs it stores `checkpoints[seq] = book.hash`. No `await` inside, so a snapshot can never see half a tick |
+| `pub.py` | `Publisher.run(stop)` | The tick loop. Tick `k` is due at `start + k × interval` on the monotonic clock, and `sched_ns = start_wall_ns + k × interval` (§6, §11). Sleeping a fixed interval each time would add every oversleep and every tick's own run time to the schedule, so the feed would slowly fall behind. A tick that runs one interval or more late still runs (no seq is ever skipped) and adds 1 to `missed_ticks` |
+| `pub.py` | `Publisher.handle_control(reader, writer)` | Reads `Subscribe`, adds `(peer host, udp_port)` to the send list, and writes `Hello(epoch, seq)` with no `await` between those two steps, so `head_seq` is exactly the last seq the subscriber will not receive. It then waits for the connection to close (`await reader.read()` returns `b""`) and removes the address. While the session is open, each side knows the other is alive |
+| `pub.py` | `Publisher.snapshot_frame() -> bytes` | `encode_snapshot(epoch, seq, book.levels)`. A separate method so tests can call it without a socket |
+| `pub.py` | `Publisher.handle_snapshot(reader, writer)` | Reads `SnapReq`, writes `snapshot_frame()`, drains, closes. M2 ignores `min_epoch`, since only one epoch exists until M5 |
+| `pub.py` | `Publisher.start()` | Opens the UDP sending endpoint (`create_datagram_endpoint`) and both TCP servers (`asyncio.start_server`) |
+| `sub.py` | `Sub` (dataclass) | The subscriber's state: `state: SubState`, `epoch`, `expected`, `pending: dict[int, DiffMsg]`, `book`, `highest_epoch`, counters (`duplicates`, `unplanned_gaps`, `integrity_errors`) and `checkpoints` |
+| `sub.py` | Events `Start`, `GotDiff(msg)`, `GotSnapshot(msg)`, `SessionClosed`; action `SendSnapReq(min_epoch)` | Small frozen dataclasses. Events are what happened to the subscriber; actions are what the I/O shell must now do. M4 adds `SendResendReq` and more |
+| `sub.py` | `step(sub, event) -> list[Action]` | The whole decision logic, Sans-I/O (§7): no socket, no clock, no `await`. It changes `sub` in place and returns the actions. INIT + `Start` → `SendSnapReq`, SYNCING. SYNCING + `GotDiff` → store in `pending`. SYNCING + `GotSnapshot` → load, then `advance`. LIVE + `GotDiff`: seq < expected → count a duplicate, drop; seq == expected → apply; seq > expected → count an unplanned gap, store it, `SendSnapReq`, SYNCING. Any + `SessionClosed` → INIT |
+| `sub.py` | `_apply(sub, msg)` | The one place a diff is applied: `book.apply(msg.diff)`, `expected += 1`. Every 100 seqs: compare `book.full_hash()` with `book.hash` (the §5 self-check; a mismatch adds to `integrity_errors`) and store `checkpoints[seq] = book.hash` |
+| `sub.py` | `_load_snapshot(sub, msg)` | Builds a **new** `OrderBook` and fills it through `set_level`, so no level from the old book survives (§7). Sets `epoch` and `expected = seq + 1`, and drops pending seqs ≤ the snapshot's seq |
+| `sub.py` | `advance(sub)` | §7 steps 1–2: while `expected` is in `pending`, pop it and `_apply`; when `pending` is empty, go LIVE. In M2 a hole that remains means a snapshot (`SendSnapReq`, SYNCING); M4 adds the resend branch (steps 3–4) |
+| `sub.py` | `DiffProtocol(asyncio.DatagramProtocol)` | `datagram_received` decodes the datagram (on a `WireError`, count it and drop it), calls `step(GotDiff)` and passes the actions to the shell. The callback is synchronous, so each `step` runs whole |
+| `sub.py` | `Subscriber.run(stop)` | The I/O shell: binds UDP, sends `Subscribe`, reads `Hello`, feeds `Start`, then waits until the control session closes or `stop` is set, and feeds `SessionClosed` |
+| `sub.py` | `Subscriber.fetch_snapshot(min_epoch)` | Started as a task when `step` returns `SendSnapReq`, because a synchronous callback can't `await`. It connects to the snapshot server, sends `SnapReq`, reads and decodes the `Snapshot`, then feeds `GotSnapshot` |
+
+**How "hashes match for 60 s" is checked before the checker exists (M3).** Both sides record `checkpoints[seq] = book.hash` every 100 seqs. A loopback test, `tests/test_m2_loopback.py`, runs one publisher and one subscriber in one event loop over real `127.0.0.1` sockets for `M2_SECONDS` (default 2; set it to 60 for the proof). It then stops the tick loop, waits until the subscriber has applied the last seq, and asserts:
+
+- the final hashes are equal, and so is every checkpoint seq both sides recorded;
+- the subscriber is LIVE, with `unplanned_gaps == 0` and `integrity_errors == 0`.
+
+It also prints `missed_ticks`.
+
+**Out of scope for M2:** the ring and retransmit (M4), the dropper (M4), epochs changing and `min_epoch` (M5), the snapshot cost and `Semaphore` (M5), the cache (M6), `Report`/`PubReport` and the checker (M3), and the `cmd/` entry points and subfleet processes (M3).
 
 ---
 
@@ -363,6 +417,12 @@ Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
 - `mypy --strict` or strict `pyright`; `@dataclass(slots=True)` for messages and state.
 
 ---
+
+## Changes from v2.4 (v2.5)
+
+- §9: "M2: what you are building": why M2 needs a snapshot, the order of one run, why Subscribe comes before SnapReq, the purpose of every M2 file and function, how the 60 s hash match is checked before the checker exists, and what stays out of M2.
+- §7: `step(sub, event) -> actions` changes `sub` and its book in place; "pure" means no I/O, no clock and no `await`. This settles the ARCHITECTURE question "Pure `step` and the book".
+- §4: `net.py` holds `read_frame`, shared by every TCP reader.
 
 ## Changes from v2.3 (v2.4)
 
