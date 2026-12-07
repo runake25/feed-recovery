@@ -1,6 +1,6 @@
 # Architecture: open questions and status
 
-[GUIDE.md](GUIDE.md) (v2.3) is the spec and holds every settled decision. This file lists only what is still undecided, each with the milestone that must settle it, plus where each milestone stands. When a question is settled, move the rule into the guide and delete the row here.
+[GUIDE.md](GUIDE.md) (v2.4) is the spec and holds every settled decision. This file lists only what is still undecided, each with the milestone that must settle it, plus where each milestone stands. When a question is settled, move the rule into the guide and delete the row here.
 
 ## Open questions
 
@@ -12,8 +12,8 @@
 
 ## Milestone status
 
-| Milestone | Status (2026-12-01) |
+| Milestone | Status (2026-12-07) |
 |---|---|
 | M0 | **Done.** `feed/book.py` and `feed/gen.py`; 24 tests pass (`tests/test_book.py`, `tests/test_gen.py`), with the 100k-diff test at 3.27 s; `mypy --strict` and `ruff check .` are clean |
-| M1 | **In progress.** `feed/wire.py`: the UDP `Diff` datagram is done. Encode checks the size from `n` before packing; decode raises `WireError` for every malformed input (oversized, truncated, trailing bytes, wrong count, wrong type, bad side, negative price or quantity). 30 tests in `tests/test_wire.py`, including Hypothesis round-trip and fuzz. Measured on the generator stream (CPython 3.14, WSL2): encode ~0.4 µs, decode ~1.7 µs per datagram; `LevelChange`, `Diff` and `DiffMsg` stay frozen (un-freezing measured 1.1 µs, kept GUIDE §5 as is). TCP frames (length prefix, the fixed-size messages, `Snapshot`, `Report`, `ResendResp`) not started |
+| M1 | **Done.** `feed/wire.py` encodes and decodes all 10 GUIDE §6 messages. UDP `Diff`: encode rejects datagrams over 1,200 bytes. TCP: every encoder returns a full frame (`len:u32` + payload, `len` ≤ `MAX_FRAME` = 65,536, sized for a 300-diff `ResendResp` ≈ 59 KB); `frame_length` validates the 4-byte prefix; decoders take the payload only. `ResendResp` carries ring bytes unchanged and its decoder walks each self-delimiting Diff, then checks the cursor lands on the frame end. Every decoder raises only `WireError` (truncated, oversized, trailing bytes, wrong count, wrong type, bad side/state/status, negative price/qty, `first > last`, duplicate snapshot level, non-OK status with diffs). 166 tests in `tests/test_wire.py` and `tests/test_wire_tcp.py`, including 18 Hypothesis properties (round trip, random bytes, one-byte corruption) at 100 examples each. Diff measured on the generator stream (CPython 3.14, WSL2): encode ~0.4 µs, decode ~1.7 µs per datagram; `LevelChange`, `Diff` and `DiffMsg` stay frozen (un-freezing measured 1.1 µs, kept GUIDE §5 as is). `mypy --strict` and `ruff check .` are clean |
 | M2 to M10 | Not started |

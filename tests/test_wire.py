@@ -14,7 +14,7 @@ from hypothesis import strategies as st
 from feed.book import ASK, BID, Diff, LevelChange, Side
 from feed.wire import (
     DIFF_HEADER,
-    ENTRY,
+    LEVEL_ENTRY,
     DiffMsg,
     MsgType,
     WireError,
@@ -46,7 +46,7 @@ def valid_buf() -> bytes:
 
 def test_layout_sizes() -> None:
     assert DIFF_HEADER.size == 27
-    assert ENTRY.size == 17
+    assert LEVEL_ENTRY.size == 17
 
 
 @pytest.mark.parametrize("n", [0, 1, 10])

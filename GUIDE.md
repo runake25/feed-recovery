@@ -1,4 +1,4 @@
-# Feed Recovery: Scope and Build Guide (Python, v2.3)
+# Feed Recovery: Scope and Build Guide (Python, v2.4)
 
 A small, reliable market-data feed that targets three failures:
 messages get lost, a late joiner needs a snapshot, and a slow reader must not stall everyone else.
@@ -192,6 +192,31 @@ Because `ResendResp` carries the total byte length in its outer TCP `len:u32` he
 
 `sched_ns` is the time the tick **was scheduled** to fire. A stalled publisher therefore shows up in the latency numbers instead of being hidden (coordinated omission).
 
+### What each message is for
+
+The layouts above say what the bytes are. This table says who sends each message, when, and what the receiver does with it.
+
+| Message | From → to | When | What it means / what the receiver does |
+|---|---|---|---|
+| `Diff` | publisher → each subscriber (UDP) | every tick | "Update #`seq` of run #`epoch`: these levels changed." One tick's changes (1–10 levels). The subscriber applies it if `seq == expected`, buffers it if it is ahead, drops it if it is a duplicate (§7) |
+| `Subscribe` | subscriber → publisher control server | once, right after connecting | "Send my diffs to this UDP port." Opens the control session |
+| `Hello` | publisher → subscriber | in reply to `Subscribe` | "I am run #`epoch`; my latest seq is `head_seq`." Tells the subscriber where the stream is. If this session closes later, the publisher has died |
+| `ResendReq` | subscriber → publisher retransmit server | a small gap is found (`advance()` step 4) | "Resend seqs `from`..`to` (inclusive) of epoch `epoch`." At most one outstanding per subscriber |
+| `ResendResp` | publisher → subscriber | in reply to `ResendReq` | `OK` + the missing Diffs, byte-for-byte as they went out on UDP (straight from the ring); `GONE` = the ring has overwritten them; `WRONG_EPOCH` = the publisher restarted. `GONE` and `WRONG_EPOCH` carry `count = 0`. The subscriber adds OK diffs to `pending`; on GONE/WRONG_EPOCH it retries once, then asks for a snapshot |
+| `SnapReq` | subscriber → snapcache (→ publisher) | at start, after a gap wider than MaxGap, or on a new epoch | "Send me the whole book, from epoch `min_epoch` or newer." `min_epoch` stops the cache serving a snapshot from a run the subscriber already knows is dead |
+| `Snapshot` | publisher → snapcache → subscriber | in reply to `SnapReq` | The complete book at exactly (`epoch`, `seq`). The subscriber replaces its book with it and continues from `seq + 1`. Every level listed has `qty > 0`, and no `(side, price)` appears twice |
+| `Report` | each subfleet → checker | every tick, one batch per subfleet | "Here is where each of my subscribers is." One entry per subscriber: `sub_id`, its `state` (INIT, SYNCING, LIVE, RECOVERING), the `epoch` and `seq` it has applied up to, and its book `hash` at that seq |
+| `PubReport` | publisher → checker | every tick | The reference: the publisher's own book `hash` at (`epoch`, `seq`). The checker compares every subscriber's `hash` against this at the **same** seq. Equal means that copy is correct; different means it has diverged (M8 alert). It also gives time-to-consistent after a fault (§11) |
+| `Cut` | snapcache or publisher recovery server → a client | just before forcibly closing a client that stopped reading (M7) | "You are too slow; I am hanging up." Not a normal goodbye. The client resyncs from INIT. `reason` codes are not defined yet; any `u8` decodes |
+
+### Codec rules settled in M1
+
+- **Frame vs datagram.** `MAX_DATAGRAM = 1200` applies only to the UDP `Diff`. A TCP frame is `len:u32` + payload, and `1 <= len <= MAX_FRAME = 65_536`: big enough for the largest legitimate frame (a 300-diff `ResendResp` of 300 × 197 B ≈ 59 KB) while a corrupt `len` is rejected before any read. Because of this cap, the publisher must refuse a `ResendReq` wider than MaxGap.
+- **Encoders return the whole frame; decoders take the payload.** Every TCP encoder returns `len` + payload. The reader does `readexactly(4)`, `frame_length()`, `readexactly(len)`, then hands only the payload (type + body) to the decoder.
+- **Only `WireError` leaves a decoder.** Size is checked before unpacking: fixed-size messages need exactly their size; counted messages need at least their header, then exactly header + entries. `struct.error`, `IndexError` and enum `ValueError` never escape.
+- **Enum codes:** `ResendStatus` OK = 0, GONE = 1, WRONG_EPOCH = 2. `SubState` INIT = 0, SYNCING = 1, LIVE = 2, RECOVERING = 3.
+- `from`/`to` are named `first`/`last` in code (`from` is a Python keyword). `first > last` is rejected. `Subscribe` with `udp_port = 0` is rejected: nothing can receive datagrams on port 0.
+
 ---
 
 ## 7. Subscriber state machine
@@ -338,6 +363,10 @@ Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
 - `mypy --strict` or strict `pyright`; `@dataclass(slots=True)` for messages and state.
 
 ---
+
+## Changes from v2.3 (v2.4)
+
+- §6: a table of what each message is for (sender, receiver, when, and what the receiver does), and the codec rules settled in M1: `MAX_FRAME = 65_536`, encoders return whole frames while decoders take payloads, only `WireError` leaves a decoder, the `ResendStatus` and `SubState` codes, and `first`/`last` for `from`/`to`.
 
 ## Changes from v2.2 (v2.3)
 
