@@ -1,6 +1,17 @@
 # Feed recovery
 
-Toy market-data feed from [GUIDE.md](GUIDE.md): unicast UDP diffs, TCP retransmit, a snapshot cache, and a checker.
+A toy market-data feed, built to the spec in [GUIDE.md](GUIDE.md): unicast UDP diffs, TCP retransmit, a snapshot cache, and a checker. **Work in progress**: the book, wire codecs and publisher core are built and tested; the network layer and recovery paths are being built now.
+
+## Status (2026-12-10)
+
+| Milestone | Status |
+|---|---|
+| M0: order book with incremental hash, seeded generator | Done |
+| M1: wire codecs for all 10 messages (UDP datagram, TCP frames) | Done |
+| M2: publisher + 1 subscriber over loopback | In progress: config, frame reader and publisher tick logic done and tested; subscriber state machine and sockets in progress |
+| M3 to M10: checker, retransmit, snapshots and epochs, snapshot cache, slow-reader isolation, divergence alert, harness, writeup | Not started |
+
+208 tests pass (`uv run pytest`), including Hypothesis property tests on every decoder; `ruff check .` and `mypy --strict feed/` are clean. Per-milestone detail is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Out of scope
 
@@ -9,10 +20,10 @@ Toy market-data feed from [GUIDE.md](GUIDE.md): unicast UDP diffs, TCP retransmi
 - Any link to the crypto dashboard, any UI, Docker or k8s
 - A second language
 
-## Architectural Notes & CPython Trade-offs
+## Design notes and CPython trade-offs
 
-Sans-I/O State Machine (sub.py): All protocol logic—gap detection, pending buffer coalescing, epoch validation, and recovery transitions—is implemented as a pure, synchronous state machine (`step(state, event) -> (state, actions)`). Because CPython asyncio is cooperatively scheduled and never preempts between await points, keeping `step()` and `book.set_level()` free of await guarantees atomic state transitions with zero lock overhead and full property-based testability via Hypothesis.
+**Incremental book hash with one choke point (`book.py`, built).** Rather than hashing the diff stream, which would make a snapshot-loaded book and a diff-replayed book hash differently, the order book keeps a 64-bit modular sum of blake2b digests over its active `(side, price, qty)` levels. Every mutation goes through `set_level()`, and external readers get a read-only `MappingProxyType`. Tests check the running hash against a full recompute after each of 100,000 seeded diffs. Snapshot loading (M2) and ghost-level fault injection (M8) will go through the same `set_level()`.
 
-Single-Choke-Point Incremental Hashing (book.py): Rather than hashing the diff stream (which breaks snapshot equivalence), the order book maintains a 64-bit modular sum of blake2b digests over active `(side, price, qty)` entries. Every mutation—live diff, snapshot load, and M8 ghost-level fault injection—is funneled through `set_level()`, while external readers access book state through a read-only MappingProxyType.
+**Sans-I/O subscriber state machine (`sub.py`, in progress).** All protocol logic (gap detection, the pending buffer, epoch checks and recovery transitions) is designed as a pure, synchronous `step(sub, event) -> list[Action]` with no sockets, clock or `await`. CPython asyncio never preempts between `await` points, so keeping `step()` and `set_level()` free of `await` makes every transition atomic without locks, and lets Hypothesis drive `step()` with random event streams. The state types and `_apply` are written; `_load_snapshot`, `advance`, `step` and their tests are next.
 
-Zero-Reserialization Ring Buffer (pub.py): While CPython lists store object references rather than contiguous C structs, the publisher packs each tick's UDP datagram once into immutable bytes and stores that reference in a fixed-capacity circular buffer (`seq % ring_depth`). Under a 100-subscriber retransmit storm, ResendReq responses stream pre-packed buffers directly to TCP sockets with zero re-encoding overhead.
+**Zero-reserialization ring buffer (`pub.py`, planned for M4).** The publisher will pack each tick's UDP datagram once into immutable `bytes` and keep that reference in a fixed-size circular buffer (`seq % ring_depth`). Because `ResendResp` embeds raw, self-delimiting Diff datagrams in one TCP frame, retransmit responses can send the stored bytes unchanged, with no re-encoding. The wire codec for this is built and tested (M1); the ring and the retransmit server are not.
