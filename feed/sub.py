@@ -63,6 +63,31 @@ def _apply(sub: Sub, msg: DiffMsg) -> None:
     sub.expected += 1
 
 
+def _load_snapshot(sub: Sub, msg: SnapshotMsg) -> None:
+    new_orderbook = OrderBook()
+    for (side, price), qty in msg.levels.items():
+        new_orderbook.set_level(side, price, qty)
+    sub.book = new_orderbook
+    sub.epoch = msg.epoch
+    sub.highest_epoch = max(sub.highest_epoch, msg.epoch)
+    sub.expected = msg.seq + 1
+    sub.pending = {k: v for k, v in sub.pending.items() if k > msg.seq}
+
+
+def advance(sub: Sub) -> list[Action]:
+
+    while sub.expected in sub.pending:
+        msg: DiffMsg = sub.pending.pop(sub.expected)
+        _apply(sub, msg)
+    if not sub.pending:
+        sub.state = SubState.LIVE
+        return []
+    sub.state = SubState.SYNCING
+    return [SendSnapReq(min_epoch=sub.highest_epoch)]
+
+def step(sub: Sub, event: Event) -> list[Action]:
+    
+
 # class Subscriber:
 #     def __init__(self, config: Config, seed_id: int) -> None:
 #         pass
