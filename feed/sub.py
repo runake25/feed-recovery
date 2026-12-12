@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import assert_never
 
 from feed.book import OrderBook
 from feed.config import Config
@@ -74,6 +75,29 @@ def _load_snapshot(sub: Sub, msg: SnapshotMsg) -> None:
     sub.pending = {k: v for k, v in sub.pending.items() if k > msg.seq}
 
 
+def _on_diff(sub: Sub, msg: DiffMsg) -> list[Action]:
+    if sub.state in (SubState.INIT, SubState.SYNCING):
+        sub.pending[msg.seq] = msg
+        return []
+    if msg.seq < sub.expected:
+        sub.duplicates += 1
+        return []
+    if msg.seq == sub.expected:
+        _apply(sub, msg)
+        return []
+    sub.unplanned_gaps += 1
+    sub.pending[msg.seq] = msg
+    sub.state = SubState.SYNCING
+    return [SendSnapReq(min_epoch=sub.highest_epoch)]
+
+
+def _on_snapshot(sub: Sub, msg: SnapshotMsg) -> list[Action]:
+    if sub.state != SubState.SYNCING:
+        return []  # late or unwanted snapshot
+    _load_snapshot(sub, msg)
+    return advance(sub)
+
+
 def advance(sub: Sub) -> list[Action]:
 
     while sub.expected in sub.pending:
@@ -85,8 +109,22 @@ def advance(sub: Sub) -> list[Action]:
     sub.state = SubState.SYNCING
     return [SendSnapReq(min_epoch=sub.highest_epoch)]
 
+
 def step(sub: Sub, event: Event) -> list[Action]:
-    
+    match event:
+        case GotDiff(msg):
+            return _on_diff(sub, msg)
+        case GotSnapshot(msg):
+            return _on_snapshot(sub, msg)
+        case Start():
+            sub.state = SubState.SYNCING
+            return [SendSnapReq(min_epoch=sub.highest_epoch)]
+        case SessionClosed():
+            sub.state = SubState.INIT
+            return []
+        case _ as unreachable:
+            assert_never(unreachable)
+
 
 # class Subscriber:
 #     def __init__(self, config: Config, seed_id: int) -> None:
