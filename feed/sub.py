@@ -122,8 +122,10 @@ def step(sub: Sub, event: Event) -> list[Action]:
         case SessionClosed():
             sub.state = SubState.INIT
             return []
-        case _ as unreachable:
-            assert_never(unreachable)
+        case _:
+            assert_never(event)
+
+
 
 
 # class Subscriber:
