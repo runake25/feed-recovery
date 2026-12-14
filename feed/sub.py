@@ -1,9 +1,21 @@
+import asyncio
 from dataclasses import dataclass, field
 from typing import assert_never
 
 from feed.book import OrderBook
 from feed.config import Config
-from feed.wire import DiffMsg, SnapshotMsg, SubState
+from feed.net import read_frame
+from feed.wire import (
+    DiffMsg,
+    SnapshotMsg,
+    SubState,
+    WireError,
+    decode_diff,
+    decode_hello,
+    decode_snapshot,
+    encode_snap_req,
+    encode_subscribe,
+)
 
 
 @dataclass(slots=True)
@@ -126,20 +138,94 @@ def step(sub: Sub, event: Event) -> list[Action]:
             assert_never(event)
 
 
+class Subscriber:
+    def __init__(self, config: Config, control_port: int, snapshot_port: int) -> None:
+        self.config = config
+        self.control_port = control_port
+        self.snapshot_port = snapshot_port
+        self.sub = Sub(config)
+        self.transport: asyncio.DatagramTransport | None = None
+        self.tasks: set[asyncio.Task[None]] = set()
+        self.wire_errors: int = 0
+
+    async def run(self, stop: asyncio.Event) -> None:
+        event_loop = asyncio.get_running_loop()
+        self.transport, _ = await event_loop.create_datagram_endpoint(
+            lambda: DiffProtocol(self),
+            local_addr=(self.config.host, 0),
+        )
+        _, udp_port = self.transport.get_extra_info("sockname")
+
+        try:
+            reader, writer = await asyncio.open_connection(
+                self.config.host, self.control_port
+            )
+            try:
+                request: bytes = encode_subscribe(udp_port)
+                writer.write(request)
+                await writer.drain()
+                frame: bytes = await read_frame(reader)
+                _ = decode_hello(frame)
+                self._execute(step(self.sub, Start()))
+
+                read_task: asyncio.Task[bytes] = asyncio.create_task(reader.read())
+                stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
+                done, pending = await asyncio.wait(
+                    [read_task, stop_task], return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                if read_task in done:
+                    if not read_task.cancelled():
+                        read_task.exception()
+                self._execute(step(self.sub, SessionClosed()))
+
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            self.transport.close()
+
+    async def fetch_snapshot(self, min_epoch: int) -> None:
+        reader, writer = await asyncio.open_connection(
+            self.config.host, self.snapshot_port
+        )
+        try:
+            request: bytes = encode_snap_req(min_epoch)
+            writer.write(request)
+            await writer.drain()
+            frame: bytes = await read_frame(reader)
+            msg: SnapshotMsg = decode_snapshot(frame)
+
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        self._execute(step(self.sub, GotSnapshot(msg)))
+
+    def on_datagram(self, data: bytes) -> None:
+        try:
+            diff_msg = decode_diff(data)
+        except WireError:
+            self.wire_errors += 1
+            return
+        self._execute(step(self.sub, GotDiff(diff_msg)))
+
+    def _execute(self, actions: list[Action]) -> None:
+        for action in actions:
+            match action:
+                case SendSnapReq(min_epoch):
+                    task = asyncio.create_task(self.fetch_snapshot(min_epoch))
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
+                case _:
+                    assert_never(action)
 
 
-# class Subscriber:
-#     def __init__(self, config: Config, seed_id: int) -> None:
-#         pass
+class DiffProtocol(asyncio.DatagramProtocol):
+    def __init__(self, subscriber: Subscriber) -> None:
+        super().__init__()
+        self.subscriber = subscriber
 
-#     def step(self, sched_ns: int) -> None:
-#         pass
-
-#     def _apply_diff(self, diff: Diff) -> None:
-#         pass
-
-#     def _load_snapshot(self, snapshot: Snapshot) -> None:
-#         pass
-
-#     def advance(self, sched_ns: int) -> None:
-#         pass
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.subscriber.on_datagram(data)
