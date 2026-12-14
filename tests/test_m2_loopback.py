@@ -25,9 +25,11 @@ def test_loopback_hashes_match() -> None:
             await pub.start()
             assert pub.control_server is not None and pub.control_server.sockets
             assert pub.snapshot_server is not None and pub.snapshot_server.sockets
+            assert pub.resend_server is not None and pub.resend_server.sockets
             control_port = pub.control_server.sockets[0].getsockname()[1]
             snapshot_port = pub.snapshot_server.sockets[0].getsockname()[1]
-            sub = Subscriber(cfg, control_port, snapshot_port)
+            retransmit_port = pub.resend_server.sockets[0].getsockname()[1]
+            sub = Subscriber(cfg, control_port, snapshot_port, retransmit_port)
             sub_task = asyncio.create_task(sub.run(sub_stop))
 
             loop = asyncio.get_running_loop()
@@ -56,7 +58,7 @@ def test_loopback_hashes_match() -> None:
             assert set(sub.sub.checkpoints) <= set(pub.checkpoints)
             for seq, digest in sub.sub.checkpoints.items():
                 assert pub.checkpoints[seq] == digest
-            assert sub.sub.unplanned_gaps == 0
+            assert sub.sub.gaps == 0
             assert sub.sub.integrity_errors == 0
             assert sub.wire_errors == 0
             print(f"final seq {pub.seq} missed_ticks {pub.missed_ticks}")
@@ -78,6 +80,9 @@ def test_loopback_hashes_match() -> None:
             if pub.snapshot_server is not None:
                 pub.snapshot_server.close()
                 await pub.snapshot_server.wait_closed()
+            if pub.resend_server is not None:
+                pub.resend_server.close()
+                await pub.resend_server.wait_closed()
             if pub.transport is not None:
                 pub.transport.close()
 
@@ -86,7 +91,7 @@ def test_loopback_hashes_match() -> None:
 
 def test_subscriber_dial_failure_closes_udp() -> None:
     async def main() -> None:
-        sub = Subscriber(Config(), control_port=1, snapshot_port=1)
+        sub = Subscriber(Config(), control_port=1, snapshot_port=1, retransmit_port=1)
         with pytest.raises(ConnectionRefusedError):
             await sub.run(asyncio.Event())
         assert sub.transport is not None
@@ -96,7 +101,7 @@ def test_subscriber_dial_failure_closes_udp() -> None:
 
 
 def test_garbage_datagram_counted() -> None:
-    sub = Subscriber(Config(), 0, 0)
+    sub = Subscriber(Config(), 0, 0, 0)
     protocol = DiffProtocol(sub)
     protocol.datagram_received(b"garbage", ("127.0.0.1", 1))
     assert sub.wire_errors == 1

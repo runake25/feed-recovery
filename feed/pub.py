@@ -4,15 +4,20 @@ from asyncio import IncompleteReadError
 
 from feed.book import OrderBook
 from feed.config import Config
+from feed.fault import Dropper
 from feed.gen import FeedGenerator
 from feed.net import read_frame
 from feed.wire import (
+    ResendReqMsg,
+    ResendStatus,
     SubscribeMsg,
     WireError,
+    decode_resend_req,
     decode_snap_req,
     decode_subscribe,
     encode_diff,
     encode_hello,
+    encode_resend_resp,
     encode_snapshot,
 )
 
@@ -25,15 +30,19 @@ class Publisher:
 
         self.seq: int = 0
         self.gen: FeedGenerator = FeedGenerator(seed_id)
+        self.dropper: Dropper | None = None
         self.book: OrderBook = OrderBook()
         self.gen.seed_book(self.book)
+        self.ring: list[tuple[int, bytes] | None] = [None] * config.ring_depth
 
         self.subscribers: set[tuple[str, int]] = set()
         self.transport: asyncio.DatagramTransport | None = None
         self.control_server: asyncio.Server | None = None
         self.snapshot_server: asyncio.Server | None = None
+        self.resend_server: asyncio.Server | None = None
 
         self.missed_ticks: int = 0
+        self.resends_served: int = 0
         self.checkpoints: dict[int, int] = {}
 
     def tick(self, sched_ns: int) -> None:
@@ -45,14 +54,37 @@ class Publisher:
         self.book.apply(diff)
         self.seq += 1
         diff_frame = encode_diff(self.epoch, self.seq, sched_ns, diff)
-        for addr, port in self.subscribers:
-            self.transport.sendto(diff_frame, (addr, port))
+
+        self.ring[self.seq % self.config.ring_depth] = (self.seq, diff_frame)
+        if self.dropper is not None:
+            outgoing = self.dropper.route(self.seq, diff_frame)
+        else:
+            outgoing = [diff_frame]
+        for frame in outgoing:
+            for addr, port in self.subscribers:
+                self.transport.sendto(frame, (addr, port))
+
         # i want to perform the checkpoints[seq] = book.hash if seq % 100 == 0
         if self.seq % self.config.checkpoint_interval == 0:
             self.checkpoints[self.seq] = self.book.hash
 
     def snapshot_frame(self) -> bytes:
         return encode_snapshot(self.epoch, self.seq, self.book.levels)
+
+    def resend_frames(self, first: int, last: int) -> list[bytes] | None:
+        if first < 1 or last > self.seq or last - first + 1 > self.config.max_gap:
+            return None
+        frames: list[bytes] = []
+        for wanted in range(first, last + 1):
+            index = wanted % self.config.ring_depth
+            entry = self.ring[index]
+            if entry is None:
+                return None
+            stored_seq, frame = entry
+            if stored_seq != wanted:
+                return None
+            frames.append(frame)
+        return frames
 
     async def start(self) -> None:
         event_loop = asyncio.get_running_loop()
@@ -65,6 +97,9 @@ class Publisher:
         )
         self.snapshot_server = await asyncio.start_server(
             self.handle_snapshot, self.config.host, self.config.snapshot_port
+        )
+        self.resend_server = await asyncio.start_server(
+            self.handle_resend, self.config.host, self.config.retransmit_port
         )
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -91,6 +126,27 @@ class Publisher:
             request: bytes = await read_frame(reader)
             _ = decode_snap_req(request)
             writer.write(self.snapshot_frame())
+            await writer.drain()
+        except IncompleteReadError, WireError, ConnectionResetError:
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def handle_resend(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            request: bytes = await read_frame(reader)
+            resend_req: ResendReqMsg = decode_resend_req(request)
+            frames = self.resend_frames(resend_req.first, resend_req.last)
+            if resend_req.epoch != self.epoch:
+                writer.write(encode_resend_resp(ResendStatus.WRONG_EPOCH, []))
+            elif frames is None:
+                writer.write(encode_resend_resp(ResendStatus.GONE, []))
+            else:
+                writer.write(encode_resend_resp(ResendStatus.OK, frames))
+                self.resends_served += 1
             await writer.drain()
         except IncompleteReadError, WireError, ConnectionResetError:
             pass

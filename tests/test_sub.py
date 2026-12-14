@@ -136,8 +136,8 @@ def test_live_duplicate_is_counted_and_leaves_the_book() -> None:
     assert sub.expected == msg.seq + 1
 
 
-def test_live_gap_requests_a_snapshot_and_counts_it() -> None:
-    pub, transport = _publisher()
+def test_live_gap_requests_a_snapshot_when_resend_is_disabled() -> None:
+    pub, transport = _publisher(Config(resend_enabled=False))
     snap = _snapshot(pub)
     for i in range(3):
         pub.tick(i)
@@ -152,7 +152,7 @@ def test_live_gap_requests_a_snapshot_and_counts_it() -> None:
     actions = step(sub, GotDiff(diffs[2]))
     assert actions == [SendSnapReq(min_epoch=pub.epoch)]
     assert sub.state == SubState.SYNCING
-    assert sub.unplanned_gaps == 1
+    assert sub.gaps == 1
     assert sub.expected == 2
     assert sub.pending == {diffs[2].seq: diffs[2]}
 

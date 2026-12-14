@@ -20,7 +20,9 @@ class Config:
     host: str = "127.0.0.1"
     control_port: int = 0
     snapshot_port: int = 0
+    retransmit_port: int = 0
     checkpoint_interval: int = 100
+    resend_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.tick_ns <= 0:

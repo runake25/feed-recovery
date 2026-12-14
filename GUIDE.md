@@ -1,11 +1,19 @@
-# Feed Recovery: Scope and Build Guide (Python, v3)
+# Feed Recovery: Scope and Build Guide (Python, v4)
 
 A small, reliable market-data feed that targets three failures:
 messages get lost, a late joiner needs a snapshot, and a slow reader must not stall everyone else.
 You deliver one implementation, one set of numbers from controlled runs, and one writeup:
 **what broke, why, the fix, the recovery time.**
 
-This file is the spec and holds every settled decision. `ARCHITECTURE.md` holds only open questions and milestone status. Git holds the history.
+This file is the spec and holds every settled rule and exact layout. [ARCHITECTURE.md](ARCHITECTURE.md) is the overview and the milestone index; each milestone's build sheet is in [milestones/](milestones/). Git holds the history.
+
+---
+
+## Start here
+
+- **New, or lost?** [ARCHITECTURE.md](ARCHITECTURE.md): the story, a picture of one run, what is built, the milestone index and the glossary.
+- **Building a milestone?** Read only its sheet in [milestones/](milestones/). Each sheet is complete: why it matters, what exists already, every function to write and what it is for, the new Python concepts, the rules that apply, the traps, the tests to hand to your test-writing agent, and the done-when. Where a sheet repeats a rule from this file, the two say the same thing.
+- **Need an exact byte layout, config field or state transition?** §5 (book, config), §6 (wire), §7 (state machine). These are the reference.
 
 ---
 
@@ -62,16 +70,17 @@ Every measured run uses a **seeded generator**:
 
 ## 3. Transport
 
-| Channel | Transport | Why |
-|---|---|---|
-| Diff stream | **Unicast UDP**, one datagram per diff | This is what live market-data feeds use (ITCH, MDP, and the feed in the exchange talk): the sender never waits for the reader, losses become holes in the sequence, and datagrams can arrive out of order |
-| Control session | TCP, subscriber → publisher | `Subscribe(udp_port)` → `Hello(epoch, head_seq)`. The publisher learns where to send. A closed session tells the subscriber the publisher has died |
-| Retransmit | TCP request/response → publisher | The process that still has the message resends it |
-| Snapshot | TCP, subscriber → snapcache → publisher | The same shape as an exchange snapshot server (for example, Glimpse) |
-| Reports | TCP → checker | |
+| Channel | Transport | Lifetime | Why |
+|---|---|---|---|
+| Diff stream | **Unicast UDP**, one datagram per diff | every tick | This is what live market-data feeds use (ITCH, MDP, and the feed in the exchange talk): the sender never waits for the reader, losses become holes in the sequence, and datagrams can arrive out of order |
+| Control session | TCP, subscriber → publisher | the whole session | `Subscribe(udp_port)` → `Hello(epoch, head_seq)`. The publisher learns where to send. Held open as a liveness signal: a closed session tells each side the other is gone |
+| Retransmit | TCP request/response → publisher | one request | The process that still has the message resends it |
+| Snapshot | TCP, subscriber → snapcache → publisher | one request | The same shape as an exchange snapshot server (for example, Glimpse). Separate from control because it is short-lived, can repeat, and moves to the snapcache in M6 |
+| Reports | TCP → checker | the whole run | |
 
 - **Loss injection** happens in the publisher's **dropper**. It leaves out whole datagrams, holds a datagram back for one tick (reordering), or sends one twice (duplication), all from a seeded random generator. It never drops TCP segments: the kernel would resend them, and its retransmission timer (often about 200 ms) would replace your own recovery time.
 - **Multicast is out of scope.** Unicast to 100 addresses exercises the same protocol.
+- **Port numbers.** Only doors someone dials get a configured port (control, snapshot, retransmit). The publisher's UDP sender and the subscriber's UDP receiver bind port 0; the subscriber reads its port back and tells the publisher in `Subscribe`.
 
 ### Where a slow reader can and cannot stall things
 
@@ -103,16 +112,17 @@ feed-recovery/
     net.py        # read_frame: the one TCP frame reader
     pub.py        # tick loop, ring, UDP fan-out, control/retransmit/snapshot servers
     sub.py        # pure state machine + asyncio I/O shell
+    fault.py      # dropper (drop/reorder/dup), stuck readers, corruption
     cache.py      # snapcache
     checker.py    # consistency + alert
     hist.py       # log-linear histogram
-    fault.py      # dropper (drop/reorder/dup), stuck readers, corruption
     config.py     # Config + startup invariant checks
   cmd/            # publisher, subfleet, snapcache, checker, harness
   tests/
   results/<date>-<host>/
   GUIDE.md        # this file: the spec
-  ARCHITECTURE.md # open design questions and milestone status only
+  ARCHITECTURE.md # overview: story, picture, what is built, milestone index, glossary
+  milestones/     # one build sheet per milestone: M0.md … M10.md
   WRITEUP.md
 ```
 
@@ -149,7 +159,7 @@ Run the 100 subscribers as asyncio tasks spread over **about 4** `subfleet` **pr
 
 Every `checkpoint_interval` (100) seqs, each subscriber's book does a full recompute (`full_hash()`) and compares it with the running `hash`. A mismatch is counted as a book-integrity error, separate from a divergence from the publisher. It catches any code path that changed `_levels` without going through `set_level` (trap 14).
 
-A full recompute of a 2,000-level book costs about 1 ms. From M3 on, the self-check is **staggered by subscriber**: subscriber `sub_id` runs it when `seq % checkpoint_interval == sub_id % checkpoint_interval`, so a subfleet process runs at most one recompute per tick, in the idle time between ticks (trap 15, §9 "M3: self-check stagger"). In M2, with one subscriber, it runs at `seq % checkpoint_interval == 0`.
+A full recompute of a 2,000-level book costs about 1 ms. With one subscriber per process (M2, M4) it runs at `seq % checkpoint_interval == 0`. From M3 on, the self-check is **staggered by subscriber**: subscriber `sub_id` runs it when `seq % checkpoint_interval == sub_id % checkpoint_interval`, so a subfleet process runs at most one recompute per tick, in the idle time between ticks (trap 15, [M3 sheet](milestones/M3.md)). Checkpoints themselves stay at `seq % checkpoint_interval == 0` on both sides.
 
 ### Publisher
 
@@ -157,7 +167,8 @@ A full recompute of a 2,000-level book costs about 1 ms. From M3 on, the self-ch
 - **Epoch** = the publisher's start time in nanoseconds (`time.time_ns()`). It only increases across restarts. Sequence numbers start again at 1 in each epoch. `(epoch, seq)` names one book state: "run X, after update N".
 - **`seq` is the last seq sent.** It starts at 0, and `tick` increments it after applying the diff and before encoding, so the first datagram carries seq 1, and `Hello(epoch, seq)` and `snapshot_frame()` both describe the book as of exactly `seq`.
 - **Snapshots** are copied synchronously between ticks, inside the publisher's event loop, so they always match an exact seq.
-- **Zero-reserialization ring buffer (`pub.py`, M4).** Pack each tick's UDP Diff datagram once into immutable `bytes` and store that reference in a fixed-size circular array (`seq % ring_depth`), rather than raw diff objects or padded `bytearray` strides. Because `ResendResp` embeds raw self-delimiting Diff datagrams inside one outer TCP frame (§6), `ResendReq` responses stream those exact pre-packed bytes unchanged without re-encoding. After the ring wraps, slot `seq % ring_depth` holds a newer diff, so the lookup checks the seq stored with each slot and answers `GONE` when it does not match the requested seq.
+- **Zero-reserialization ring buffer (M4).** Each tick's UDP Diff datagram is packed once into immutable `bytes`, and that reference is stored in a fixed-size circular array at slot `seq % ring_depth`, together with its seq. `ResendResp` embeds raw self-delimiting Diff datagrams inside one outer TCP frame (§6), so a resend streams those exact bytes without re-encoding. After the ring wraps, a slot holds a newer seq, so the lookup checks the stored seq and answers `GONE` when it does not match.
+- **The ring stores what was sent, the dropper decides what arrives.** Loss is a property of the network, not of the publisher, so the ring keeps every datagram, including the ones the dropper withheld.
 
 ### Divergence detection
 
@@ -176,7 +187,7 @@ A full recompute of a 2,000-level book costs about 1 ms. From M3 on, the self-ch
 | `cache_ttl_ns` | `2_000_000_000` (2 s) | Snapcache TTL |
 | `max_gap` | `300` | **Must be > `cache_ttl_ns // tick_ns`** (200), or every cached snapshot leads to another snapshot request (trap 2). A plain field, not derived: tests must be able to build a config that breaks the rule. The default 300 = 1.5 × 200 is the headroom; the check is the rule |
 | `ring_depth` | `10_000` | **Must be ≥ 2 × `max_gap`** |
-| `retransmit_timeout_ns` | `50_000_000` (50 ms) | One retry, then snapshot |
+| `retransmit_timeout_ns` | `50_000_000` (50 ms) | How long one resend request may take. One retry, then snapshot |
 | `snapshot_timeout_ns` | `500_000_000` (500 ms) | |
 | `max_diff_entries` | `10` | **`27 + 17 × max_diff_entries` must be ≤ `MAX_DATAGRAM`** (1,200, imported from `wire.py`). The encoder also asserts this |
 | `snapshot_cost_ns` | `20_000_000` (20 ms) | Artificial snapshot cost under `Semaphore(1)` (M5): one request at a time, like a real exchange snapshot server |
@@ -184,8 +195,9 @@ A full recompute of a 2,000-level book costs about 1 ms. From M3 on, the self-ch
 | `recovery_writer_deadline_ns` | `250_000_000` (250 ms) | How long a stuck recovery client gets before it is cut off |
 | `report_cadence` | `1` | A count of ticks, not a time: one report batch per subfleet every this many ticks |
 | `checkpoint_interval` | `100` | A count of seqs. Publisher and subscriber record `checkpoints[seq] = book.hash` when `seq % checkpoint_interval == 0`; the self-check uses the same interval |
+| `resend_enabled` | `True` | **The loss-scenario switch.** `False` = the broken baseline: every hole goes to a snapshot, exactly M2's behaviour. `True` = holes up to `max_gap` are resent. Both versions stay in the code so the same build measures both (M3, M9) |
 | `host` | `"127.0.0.1"` | |
-| `control_port`, `snapshot_port` | `0` | `0` means "the OS picks a free port", which tests need. The retransmit server (M4) adds its own port field |
+| `control_port`, `snapshot_port`, `retransmit_port` | `0` | `0` means "the OS picks a free port", which tests need. Read the real port back from `server.sockets[0].getsockname()[1]` |
 
 **Invariant checks.** `__post_init__` refuses to build a config that breaks a rule, so an invalid config can't exist at all. It checks, in this order: `tick_ns > 0`; `max_gap > cache_ttl_ns // tick_ns`; `ring_depth >= 2 * max_gap`; `27 + 17 * max_diff_entries <= MAX_DATAGRAM`. Every failure raises `ConfigError(ValueError)` with a message that names the broken rule and the value it got. One error type means a caller or test writes `except ConfigError` once and catches every bad config.
 
@@ -230,7 +242,7 @@ PubReport  = ts_ns:i64 epoch:u64 seq:u64 hash:u64
 Cut        = reason:u8
 ```
 
-Because `ResendResp` carries the total byte length in its outer TCP `len:u32` header and each embedded Diff is self-delimiting (`27 + 17 * n` bytes), the publisher stores raw UDP Diff bytes in the ring buffer and writes them directly into `ResendResp` with zero re-serialization. The decoder reads `count` sequential Diff payloads and verifies that the cursor lands on the exact end of the outer TCP frame.
+Because `ResendResp` carries the total byte length in its outer TCP `len:u32` header and each embedded Diff is self-delimiting (`27 + 17 * n` bytes), the publisher stores raw UDP Diff bytes in the ring buffer and writes them directly into `ResendResp` with zero re-serialization. The decoder reads `count` sequential Diff payloads and verifies that the cursor lands on the exact end of the outer TCP frame. `decode_resend_resp` returns `ResendRespMsg(status, diffs: tuple[DiffMsg, ...])`, already decoded.
 
 `sched_ns` is the time the tick **was scheduled** to fire, not when it actually ran. A stalled publisher therefore shows up in the latency numbers instead of being hidden (coordinated omission).
 
@@ -243,8 +255,8 @@ A 2,000-level `Snapshot` is `20 + 17 × 2000` = 34,020 bytes, under `MAX_FRAME`.
 | `Diff` | publisher → each subscriber (UDP) | every tick | "Update #`seq` of run #`epoch`: these levels changed." One tick's changes (1–10 levels). The subscriber applies it if `seq == expected`, buffers it if it is ahead, drops it if it is a duplicate (§7) |
 | `Subscribe` | subscriber → publisher control server | once, right after connecting | "Send my diffs to this UDP port." Opens the control session |
 | `Hello` | publisher → subscriber | in reply to `Subscribe` | "I am run #`epoch`; my latest seq is `head_seq`." Tells the subscriber where the stream is. If this session closes later, the publisher has died |
-| `ResendReq` | subscriber → publisher retransmit server | a small gap is found (`advance()` step 4) | "Resend seqs `from`..`to` (inclusive) of epoch `epoch`." At most one outstanding per subscriber |
-| `ResendResp` | publisher → subscriber | in reply to `ResendReq` | `OK` + the missing Diffs, byte-for-byte as they went out on UDP (straight from the ring); `GONE` = the ring has overwritten them; `WRONG_EPOCH` = the publisher restarted. `GONE` and `WRONG_EPOCH` carry `count = 0`. The subscriber adds OK diffs to `pending`; on GONE/WRONG_EPOCH it retries once, then asks for a snapshot |
+| `ResendReq` | subscriber → publisher retransmit server | a small hole is found (`advance` step 4) | "Resend seqs `from`..`to` (inclusive) of epoch `epoch`." At most one outstanding per subscriber |
+| `ResendResp` | publisher → subscriber | in reply to `ResendReq` | `OK` + the missing Diffs, byte-for-byte as they went out on UDP (straight from the ring); `GONE` = the ring no longer holds all of them (or the range is not servable, [M4 sheet](milestones/M4.md)); `WRONG_EPOCH` = the publisher restarted. `GONE` and `WRONG_EPOCH` carry `count = 0`. The subscriber adds OK diffs to `pending`; on GONE/WRONG_EPOCH it retries once, then asks for a snapshot |
 | `SnapReq` | subscriber → snapcache (→ publisher) | at start, after a gap wider than MaxGap, or on a new epoch | "Send me the whole book, from epoch `min_epoch` or newer." `min_epoch` stops the cache serving a snapshot from a run the subscriber already knows is dead |
 | `Snapshot` | publisher → snapcache → subscriber | in reply to `SnapReq` | The complete book at exactly (`epoch`, `seq`). The subscriber replaces its book with it and continues from `seq + 1`. Every level listed has `qty > 0`, and no `(side, price)` appears twice |
 | `Report` | each subfleet → checker | every `report_cadence` ticks, one batch per subfleet | "Here is where each of my subscribers is." One entry per subscriber: `sub_id`, its `state` (INIT, SYNCING, LIVE, RECOVERING), the `epoch` and `seq` it has applied up to, and its book `hash` at that seq |
@@ -267,41 +279,48 @@ Write it as a **pure, synchronous function** (Sans-I/O), `step(sub, event) -> li
 
 "Pure" here means no I/O, no clock and no `await`: the same state and event always give the same result. It does **not** mean "never mutates". `step` changes `sub` and its book in place and returns only the actions. Returning a new state would copy a 2,000-level book on every datagram, about 100 copies a second for each of 25 books per process. Sans-I/O libraries such as `h11` mutate their state object in the same way.
 
+This section is the complete machine, as it stands once M4 is built. Each sheet in [milestones/](milestones/) says which part it adds.
+
 ### Types (`feed/sub.py`)
 
-- **`Sub`**, `@dataclass(slots=True)`, **not frozen** (`step` changes it): `config: Config` (required, first), `epoch`, `highest_epoch`, `state: SubState = SubState.INIT`, `expected` (the next seq to apply), `pending: dict[int, DiffMsg]` (diffs that arrived early, keyed by seq), `book: OrderBook`, the counters `duplicates`, `unplanned_gaps`, `integrity_errors`, and `checkpoints: dict[int, int]`. Mutable defaults (`pending`, `book`, `checkpoints`) use `field(default_factory=...)`, so no two subscribers share one object. M4 adds `outstanding_resend` (at most one) and `retries`; M3 adds `sub_id`.
-- **Events** (what happened to the subscriber) and **actions** (what the I/O shell must do now) are `@dataclass(frozen=True, slots=True)` classes: events `Start`, `GotDiff(msg: DiffMsg)`, `GotSnapshot(msg: SnapshotMsg)`, `SessionClosed`; action `SendSnapReq(min_epoch: int)`. Type aliases `type Event = Start | GotDiff | GotSnapshot | SessionClosed` and `type Action = SendSnapReq` make `step` fully typed and let `match` on the event be checked. M4 extends `Action` with `SendResendReq`.
-- `_apply`, `_load_snapshot`, `advance` and `step` are **module-level functions that take `sub` first**, not methods. The `Subscriber` class is the I/O shell (§9 step 6): it owns a `Sub`, turns network input into events, calls `step`, and carries out the returned actions.
+- **`Sub`**, `@dataclass(slots=True)`, **not frozen** (`step` changes it): `config: Config` (required, first), `epoch`, `highest_epoch`, `state: SubState = SubState.INIT`, `expected` (the next seq to apply), `pending: dict[int, DiffMsg]` (diffs that arrived early, keyed by seq), `book: OrderBook`, `checkpoints: dict[int, int]`, and the counters `duplicates`, `gaps` (holes seen while LIVE), `integrity_errors`, `resend_requests`, `snapshot_loads`. M4 adds `outstanding_resend: tuple[int, int] | None` (the `(first, last)` in flight, at most one) and `retried: bool` (this hole has already failed once; "clear" sets it back to `False`). M3 adds `sub_id`. Mutable defaults (`pending`, `book`, `checkpoints`) use `field(default_factory=...)`, so no two subscribers share one object.
+- **Events** (what happened to the subscriber) and **actions** (what the I/O shell must do now) are `@dataclass(frozen=True, slots=True)` classes.
+  - Events: `Start`, `GotDiff(msg: DiffMsg)`, `GotSnapshot(msg: SnapshotMsg)`, `SessionClosed`; M4 adds `GotResend(first: int, last: int, msg: ResendRespMsg)` and `ResendTimeout(first: int, last: int)`.
+  - Actions: `SendSnapReq(min_epoch: int)`; M4 adds `SendResendReq(epoch: int, first: int, last: int)`.
+  - `type Event = ...` and `type Action = ...` unions make `step` fully typed and let `match` with `assert_never` prove every case is handled.
+  - Resend events carry the `(first, last)` they answer, so `step` can ignore an answer to a request it no longer waits for.
+- `_apply`, `_load_snapshot`, `advance` and `step` are **module-level functions that take `sub` first**, not methods. The `Subscriber` class is the I/O shell: it owns a `Sub`, turns network input into events, calls `step`, and carries out the returned actions.
 
 ### Helpers
 
-- **`_apply(sub, msg)`**: the one place a diff is applied. `sub.book.apply(msg.diff)`; then, if `msg.seq` is a checkpoint seq, the self-check (`book.full_hash()` vs `book.hash`; a mismatch adds 1 to `integrity_errors`) and `checkpoints[msg.seq] = book.hash`; then `expected += 1`. Precondition: `msg.seq == sub.expected`. It has exactly two callers, which both check that first: `step` (LIVE, in-order diff) and `advance` (draining `pending`).
-- **`_load_snapshot(sub, msg)`**: builds a **new** `OrderBook`, fills it through `set_level` for each level in the snapshot, and makes it `sub.book`, so no level from the old book survives. Sets `epoch` from the snapshot, `highest_epoch = max(highest_epoch, epoch)`, and `expected = seq + 1`. Drops every pending seq ≤ the snapshot's seq, without deleting from the dict while iterating it (loop over a copy of the keys, or build a new dict). Does not change `state`.
-- **`advance(sub)`**, called after anything is added to `pending` (also strictly synchronous, zero `await`):
+- **`_apply(sub, msg)`**: the one place a diff is applied. `sub.book.apply(msg.diff)`; then, if `msg.seq` is a checkpoint seq, the self-check (`book.full_hash()` vs `book.hash`; a mismatch adds 1 to `integrity_errors`) and `checkpoints[msg.seq] = book.hash`; then `expected += 1`. Precondition: `msg.seq == sub.expected`. Its callers check that first.
+- **`_load_snapshot(sub, msg)`**: builds a **new** `OrderBook`, fills it through `set_level` for each level in the snapshot, and makes it `sub.book`, so no level from the old book survives. Sets `epoch` from the snapshot, `highest_epoch = max(highest_epoch, epoch)`, and `expected = seq + 1`. Drops every pending seq ≤ the snapshot's seq, without deleting from the dict while iterating it. Adds 1 to `snapshot_loads`; clears `outstanding_resend` and `retried`. Does not change `state`.
+- **`_to_snapshot(sub)`**: the one way into SYNCING after a hole: clears `outstanding_resend` and `retried`, sets SYNCING, returns `[SendSnapReq(highest_epoch)]`.
+- **`advance(sub)`**, called after anything is added to `pending` (strictly synchronous, zero `await`):
   1. While `expected` is in `pending`: pop that diff and `_apply` it.
-  2. If `pending` is empty, go to **LIVE**.
-  3. Otherwise there is a hole. If `max(pending) - expected > MaxGap`, request a snapshot and go to **SYNCING**.
-  4. Otherwise, if no resend is outstanding, request a resend of `[expected, min(pending) - 1]` and go to **RECOVERING**.
-
-  In M2, any hole left after step 1 means a snapshot (`SendSnapReq`, SYNCING); M4 adds steps 3–4.
+  2. If `pending` is empty: go **LIVE**, clear `outstanding_resend` and `retried`, return `[]`. The hole is closed, whoever closed it.
+  3. A hole remains. If `resend_enabled` is `False`, or `max(pending) - expected > max_gap`: `_to_snapshot`.
+  4. Otherwise go **RECOVERING**. If no resend is outstanding: set `outstanding_resend = (expected, min(pending) - 1)`, add 1 to `resend_requests`, return `[SendResendReq(epoch, expected, min(pending) - 1)]`. If one is outstanding: return `[]` (at most one in flight).
 
 ### Transitions
 
-| State      | Event                                         | Action → next state                                                                                                                                                                    |
-| ---------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| INIT       | start                                         | `SnapReq(min_epoch = highest seen or 0)` → SYNCING                                                                                                                                     |
-| SYNCING    | Diff                                          | add to `pending`                                                                                                                                                                       |
-| SYNCING    | Snapshot (E, S)                               | if `pending` holds a diff with an epoch > E: discard the snapshot and request again with `min_epoch` set. Otherwise `_load_snapshot`, then `advance()` |
-| LIVE       | Diff with a newer epoch                       | add to `pending`, `SnapReq(min_epoch = new)` → SYNCING                                                                                                                                 |
-| LIVE       | seq < expected                                | duplicate → count it, drop it                                                                                                                                                          |
-| LIVE       | seq == expected                               | `_apply` it                                                                                                                                                                            |
-| LIVE       | seq > expected                                | add to `pending`, `advance()` (in M2: count an unplanned gap, `SendSnapReq` → SYNCING)                                                                                                 |
-| RECOVERING | Diff (same epoch)                             | drop it if seq < expected; otherwise add to `pending` and `advance()`. **A late live datagram can fill the hole before the resend arrives.**                                           |
-| RECOVERING | ResendResp OK                                 | add its diffs ≥ expected to `pending`, clear `outstanding_resend`, `advance()`. **Go LIVE only once** `pending` **has drained, meaning everything is contiguous.**                     |
-| RECOVERING | GONE / WRONG_EPOCH / timeout                  | retry once, then snapshot → SYNCING                                                                                                                                                    |
-| any        | control session closed, or 3 ticks of silence | → INIT                                                                                                                                                                                 |
+| State | Event | Action → next state |
+|---|---|---|
+| INIT | `Start` | `SendSnapReq(highest_epoch)` → SYNCING |
+| INIT, SYNCING | `GotDiff` | add to `pending` |
+| SYNCING | `GotSnapshot` (E, S) | `_load_snapshot`, then `advance` (M5: if `pending` holds a diff with an epoch > E, discard the snapshot and request again with `min_epoch` set) |
+| other than SYNCING | `GotSnapshot` | ignore (late or unwanted) |
+| LIVE, RECOVERING | `GotDiff`, seq < expected | duplicate → `duplicates += 1`, drop |
+| LIVE | `GotDiff`, seq == expected | `_apply` (the fast path) |
+| LIVE | `GotDiff`, seq > expected | `gaps += 1`, add to `pending`, `advance` |
+| RECOVERING | `GotDiff`, seq ≥ expected | add to `pending`, `advance`. **A late live datagram can fill the hole before the resend arrives**; `advance` step 2 then goes LIVE |
+| LIVE (M5) | `GotDiff` with a newer epoch | add to `pending`, `SendSnapReq(min_epoch = new)` → SYNCING |
+| any | `GotResend` / `ResendTimeout` whose `(first, last)` ≠ `outstanding_resend` | ignore: an answer to a request that no longer matters |
+| RECOVERING | `GotResend`, status OK | clear `outstanding_resend` and `retried`; add each diff with `seq >= expected` to `pending`; `advance`. **Go LIVE only once `pending` has drained, meaning everything is contiguous** |
+| RECOVERING | `GotResend` GONE / WRONG_EPOCH, or `ResendTimeout` | if not `retried`: set `retried = True`, clear `outstanding_resend`, `advance` (sends one new request). Otherwise `_to_snapshot` |
+| any | `SessionClosed` (M5: or 3 ticks of silence) | → INIT, clear `outstanding_resend` and `retried` |
 
-A resend response that arrives after a live datagram has already filled the hole contains only duplicates. They are dropped; that is expected.
+A resend response that arrives after a live datagram has already filled the hole no longer matches `outstanding_resend` (step 2 cleared it), so it is ignored; that is expected.
 
 ---
 
@@ -319,105 +338,11 @@ A resend response that arrives after a live datagram has already filled the hole
 
 ## 9. Milestones
 
-**For each fault, build and measure the broken version before you fix it.**
+**For each fault, build and measure the broken version before you fix it.** For loss, the broken version is M2's "every hole → snapshot". It stays in the code behind `resend_enabled = False`, so it can still be measured after the fix exists.
 
-| # | Build | Done when |
-|---|---|---|
-| M0 | `book`: generator, apply, incremental hash | After 100k diffs, the incremental hash equals a full recompute at every step; same-seed determinism and different-seed divergence tests pass; direct external writes via the read-only view raise `TypeError`, and a test mutating `_levels` directly is caught by full recompute |
-| M1 | `wire` codecs | Round-trip tests pass. Hypothesis property tests on every decoder pass. Truncated input, oversized input, trailing bytes, and a wrong `count` raise clean errors. The encoder rejects datagrams over 1,200 bytes |
-| M2 | Publisher + 1 subscriber: control session + UDP stream, no faults | Hashes match for a 60 s run |
-| M3 | Checker + per-tick reports; scale to 100 subscribers in about 4 subfleets; stagger the self-check by `sub_id` | Baseline run: every subscriber is consistent every tick. Save the baseline latency histogram. Unplanned gaps (any not caused by the dropper) = 0. No subfleet runs more than one full recompute per tick |
-| M4 | Dropper (drop / reorder / dup), `pending` buffer, ring, retransmit | 1% random loss, a 50-datagram burst, and reorder-by-one all recover **without any snapshot**. A test shows a late live datagram filling a hole before its resend lands |
-| M5 | Snapshot, epoch, MaxGap; publisher kill/restart **without the cache** | A 400-datagram burst recovers via snapshot. Restart: upstream snapshot fetches ≈ 100. Record time-to-consistent and how far the tick loop slips |
-| M6 | `snapcache` with session-based invalidation | Same restart: **1 upstream fetch per epoch**. A test shows a cached snapshot from the dead epoch is never served once the session has dropped |
-| M7 | Slow reader on the recovery path. **Broken:** the snapcache broadcast does `write` + `await drain()` for each waiter in turn, with one stuck client among 100 during a restart storm. **Fixed:** the broadcast does `put_nowait` into per-client writer tasks; a writer past its deadline cuts its client | Broken: the healthy 99's time-to-consistent jumps. Fixed: it matches the storm with no stuck client, and the stuck client is cut and later resyncs. **Control:** a stuck *stream* reader leaves the healthy 99's live p99 at baseline |
-| M8 | Divergence alert | A subscriber with an injected ghost level stays LIVE with its seq advancing; the alert fires within K reports while its liveness check stays green |
-| M9 | Harness: every scenario × N = 30, raw CSV per run | One command reproduces every number |
-| M10 | Writeup | §13 |
+**Build order: M0, M1, M2, M4, M3, M5, …, M10.** M4 comes before M3: its done-when is about correctness, which an in-process test can prove with the M2 setup, while M3 adds the checker, the histogram and 100 subscribers needed to *measure*. M3 then measures both sides of the loss switch at scale. The milestone names stay as they are.
 
-Rough pace: one milestone every 2–4 evenings, so about 4–5 weeks part-time.
-
-### M2: what you are building
-
-**In one sentence:** the publisher changes its book every 10 ms and sends each change as one UDP `Diff`; one subscriber gets a starting copy of the book, applies every `Diff`, and its book hash equals the publisher's at the same seq for 60 s.
-
-**Why M2 already needs a snapshot.** The generator fills 1,000 levels per side at startup, and the deep levels never change after that (§2). No `Diff` ever mentions them, so a subscriber that starts from an empty book and only applies diffs can never match. Only a `Snapshot` carries the whole book. (Letting the subscriber run its own `FeedGenerator` with the same seed only works if it joins at seq 0, and it ties the subscriber to the generator; rejected.) M2's snapshot server is the minimum: no `Semaphore(1)`, no snapshot cost and no cache. M5 adds the cost and M6 the cache.
-
-**One run, step by step:**
-
-1. **Publisher starts.** It builds `Config` (which checks the invariants), sets `epoch = time.time_ns()`, seeds its book from the generator, sets `seq = 0`, opens the control and snapshot servers, and starts the tick loop. It ticks even with no subscribers.
-2. **Subscriber opens its UDP socket** on port 0, so the OS picks a free port, and reads back which port it got.
-3. **Subscriber connects to the control server** and sends `Subscribe(udp_port)`. The publisher adds `(host, udp_port)` to its send list and answers `Hello(epoch, head_seq)`. Diffs start arriving from the next tick.
-4. **`step(Start)`** returns `SendSnapReq` and moves the subscriber to SYNCING. Diffs that arrive while it waits are kept in `pending`.
-5. **The snapshot server** reads the `SnapReq`, copies the book with its `(epoch, seq)` with no `await` in between, sends the `Snapshot` and closes the connection.
-6. **`step(GotSnapshot)`** loads the snapshot (`expected = S + 1`, pending ≤ S dropped), then `advance` applies the rest of `pending` in order. Pending is now empty → LIVE.
-7. **LIVE:** each `Diff` with `seq == expected` is applied. One run is thousands of repeats of this step.
-
-**Why Subscribe comes before SnapReq.** The publisher answers `Hello` at `head_seq` H, and every diff after H goes to the new address. The snapshot is taken later, at some S ≥ H, so every diff from S + 1 on is either in `pending` already or on its way. Ask for the snapshot first and the diffs sent between the snapshot and the `Subscribe` reach no one: a hole that M2 cannot fill.
-
-**Build order.** Steps 1–4 are pure code with no sockets; steps 5–7 are the socket half. Run the tests after each step.
-
-**Step 1: `feed/config.py`: `Config`, `ConfigError`.** One place for every number in §5, so no magic numbers hide in `pub.py`, and a config that would loop forever (trap 2) can't be built. Fields, defaults, units and invariant order: §5 "Parameters".
-
-**Step 2: `feed/net.py`: `async read_frame(reader: asyncio.StreamReader) -> bytes`.** Every TCP message on both sides arrives through this one function, so the framing rule from M1 lives in one place: `readexactly(FRAME_LENGTH.size)` → `frame_length(header)` → `readexactly(length)` → return the payload for a decoder.
-- `readexactly`, not `read`: TCP is a byte stream, so a 4-byte header can arrive in pieces; `read(4)` returns whatever has arrived (possibly 2 bytes), while `readexactly(4)` waits for all 4. Message boundaries come from the length prefix, not from the read call.
-- A bad length raises `WireError` before any payload is read.
-- A connection closed mid-frame raises `asyncio.IncompleteReadError`. Let it propagate: half a frame is useless, and the error is the "peer hung up" signal that `handle_control` (subscriber left) and the subscriber (publisher died) act on. Don't name a local variable `frame_length`: assigning to that name anywhere in the function makes it local everywhere in the function, and the call to the imported function fails with `UnboundLocalError`.
-
-**Step 3: `feed/pub.py`, pure part.**
-
-| Name | What it is for |
-|---|---|
-| `Publisher(config: Config, seed_id: int)` | Holds the publisher's state: `config`; `epoch = time.time_ns()`; `seq = 0` (last seq sent); `gen = FeedGenerator(seed_id)`; `book`, seeded in `__init__` with `gen.seed_book(book)` so it holds 2,000 levels before the first tick; `subscribers: set[tuple[str, int]]` (each subscriber's `(host, udp_port)`; a set, because addresses are added and removed and must never get two sends); `transport: asyncio.DatagramTransport | None` (`None` until `start()`); `missed_ticks: int`; `checkpoints: dict[int, int]` (seq → hash). `seed_id` is a parameter so a test can build `FeedGenerator(seed_id)` with the same value side by side |
-| `tick(sched_ns: int) -> None` | One tick, synchronous: `gen.next_diff()` → `book.apply` → `seq += 1` → `encode_diff(epoch, seq, sched_ns, diff)` → `transport.sendto` to every address → if `seq % checkpoint_interval == 0`, `checkpoints[seq] = book.hash`. Raises `RuntimeError` if `transport` is `None`: a tick before `start()` is a bug, not a case to skip. Zero subscribers is a normal case: the send loop runs zero times. No `await` inside, so a snapshot can never see half a tick |
-| `snapshot_frame() -> bytes` | `encode_snapshot(epoch, seq, book.levels)`: the whole book as one frame. A separate method so tests can call it without a socket |
-
-**Step 4: `feed/sub.py`, pure part.** `Sub`, the events, the action, `_apply`, `_load_snapshot`, `advance` and `step`, as specified in §7. M2's part of `step`:
-- INIT + `Start` → `[SendSnapReq(highest_epoch)]`, SYNCING.
-- SYNCING + `GotDiff` → store in `pending`, apply nothing.
-- SYNCING + `GotSnapshot` → `_load_snapshot`, then `advance`.
-- LIVE + `GotDiff`: seq < expected → `duplicates += 1`, drop; seq == expected → `_apply`; seq > expected → `unplanned_gaps += 1`, store it, `SendSnapReq`, SYNCING.
-- Any + `SessionClosed` → INIT.
-
-**Step 5: `feed/pub.py` with sockets.**
-
-| Name | What it is for |
-|---|---|
-| `Publisher.start()` | Opens the UDP sending endpoint (`loop.create_datagram_endpoint`) into `transport`, and both TCP servers (`asyncio.start_server`). With port 0, read the real port back from `server.sockets[0].getsockname()[1]` |
-| `Publisher.run(stop: asyncio.Event)` | The tick loop. Tick `k` is due at `start + k × tick_ns` on the monotonic clock, and `sched_ns = start_wall_ns + k × tick_ns` (§6, §11). Sleeping a fixed interval each time would add every oversleep and every tick's own run time to the schedule, so the feed would slowly fall behind. A tick that runs one interval or more late still runs (no seq is ever skipped) and adds 1 to `missed_ticks` |
-| `Publisher.handle_control(reader, writer)` | Reads `Subscribe`, adds `(peer host, udp_port)` to `subscribers` (peer host from `writer.get_extra_info("peername")`), and writes `Hello(epoch, seq)` with no `await` between those two steps, so `head_seq` is exactly the last seq the subscriber will not receive. It then waits for the connection to close (`await reader.read()` returns `b""`) and removes the address. While the session is open, each side knows the other is alive |
-| `Publisher.handle_snapshot(reader, writer)` | Reads `SnapReq`, writes `snapshot_frame()`, drains, closes. M2 ignores `min_epoch`, since only one epoch exists until M5 |
-
-**Step 6: `feed/sub.py`, I/O shell.** The only subscriber code that touches sockets: it turns network events into `step` events and carries out the actions `step` returns.
-
-| Name | What it is for |
-|---|---|
-| `DiffProtocol(asyncio.DatagramProtocol)` | `datagram_received` decodes the datagram (on a `WireError`, count it and drop it), calls `step(GotDiff)` and passes the actions to the shell. The callback is synchronous, so each `step` runs whole |
-| `Subscriber.run(stop)` | Binds UDP, sends `Subscribe`, reads `Hello`, feeds `Start`, then waits until the control session closes or `stop` is set (`asyncio.wait(..., return_when=FIRST_COMPLETED)`), and feeds `SessionClosed` |
-| `Subscriber.fetch_snapshot(min_epoch)` | Started as a task when `step` returns `SendSnapReq`, because the synchronous UDP callback can't `await`. Keep a reference to the task (an unreferenced task can be garbage-collected mid-run). It connects to the snapshot server, sends `SnapReq`, reads and decodes the `Snapshot`, then feeds `GotSnapshot` |
-
-**Step 7: `tests/test_m2_loopback.py`.** The done-when. See below.
-
-**Step 8: green.** `pytest`, `ruff check .`, `mypy --strict feed/`. Update the M2 row in `ARCHITECTURE.md`.
-
-**How "hashes match for 60 s" is checked before the checker exists (M3).** Both sides record `checkpoints[seq] = book.hash` at every `checkpoint_interval` seqs. The loopback test runs one publisher and one subscriber in one event loop over real `127.0.0.1` sockets for `M2_SECONDS` (default 2; set it to 60 for the proof). It then stops the tick loop, waits until the subscriber has applied the last seq, and asserts:
-
-- the final hashes are equal, and so is every checkpoint seq both sides recorded;
-- the subscriber is LIVE, with `unplanned_gaps == 0` and `integrity_errors == 0`.
-
-It also prints `missed_ticks`. Put the 60 s run's final seq and `missed_ticks` in the commit message.
-
-**Out of scope for M2:** the ring and retransmit (M4), the dropper (M4), epochs changing and `min_epoch` (M5), the snapshot cost and `Semaphore` (M5), the cache (M6), `Report`/`PubReport` and the checker (M3), the self-check stagger (M3), and the `cmd/` entry points and subfleet processes (M3).
-
-### M3: self-check stagger
-
-With about 25 subscribers per subfleet process, all checkpointing at `seq % 100 == 0`, every book in the process runs `full_hash()` (~1 ms each) on the same tick: about 25 ms of blocking, longer than one 10 ms tick, every 100 ticks. Every subscriber in that process falls more than two ticks behind, which shows up in time-to-consistent like a GC pause.
-
-**Rule:** `Sub` gets a `sub_id` (assigned by its subfleet). `_apply` runs the full self-check when `seq % checkpoint_interval == sub_id % checkpoint_interval`, so at most one ~1 ms recompute runs per process per tick, in the ~9 ms of idle time between ticks. Every book is still fully verified every `checkpoint_interval` seqs.
-
-**Checkpoints stay at `seq % checkpoint_interval == 0`.** They only store `book.hash` (cheap), and the publisher and subscriber must record the same seqs.
-
-**Where it changes:** `sub.py` (`sub_id` field, the self-check condition in `_apply`) and the subfleet that assigns ids. `pub.py` is unchanged.
+The milestone index, with status, is in [ARCHITECTURE.md](ARCHITECTURE.md#milestones). Each milestone's build sheet, with its done-when, is in [milestones/](milestones/).
 
 ---
 
@@ -425,7 +350,7 @@ With about 25 subscribers per subfleet process, all checkpointing at `seq % 100 
 
 | Scenario | Fault | Broken baseline | Fixed | Headline |
 |---|---|---|---|---|
-| Loss | 1% random; 50-burst; reorder; dup; 400-burst | snapshot on every gap | retransmit for small gaps, snapshot for wide ones | time-to-consistent distribution |
+| Loss | 1% random; 50-burst; reorder; dup; 400-burst | snapshot on every gap (`resend_enabled = False`) | retransmit for small gaps, snapshot for wide ones | time-to-consistent distribution |
 | Restart storm | kill + restart the publisher; 100 clients, no reconnect jitter | no cache | snapcache | upstream fetches; time-to-consistent |
 | Recovery-path slow reader | 1 of 100 stops reading its snapshot connection during the storm | serial `await drain()` broadcast | per-client writers + deadline cut | healthy 99 time-to-consistent p99 |
 | Stream slow reader (control) | 1 subscriber stops reading UDP for 10 s | — | — | healthy 99 live p99 (unchanged by construction); the stuck one's recovery time |
@@ -459,7 +384,7 @@ With about 25 subscribers per subfleet process, all checkpointing at `seq % 100 
 
 1. **The built-in** `hash()` **is randomized for each process.** Use `blake2b`.
 2. **TTL, MaxGap, and ring depth are linked.** A snapshot up to TTL old leaves a gap of up to TTL / tick diffs. If MaxGap is below that, the subscriber asks for another snapshot. If the ring is shallower than MaxGap, the resend comes back GONE and the subscriber again asks for a snapshot. Both are loops, so `Config` refuses to build rather than let you find them in the data.
-3. **The retransmit server gets stampeded next.** After a restart, 100 clients each ask for up to about 200 diffs at once. Measure it.
+3. **The retransmit server gets stampeded next.** After a restart, or with one dropper for the whole fan-out, 100 clients each ask for the same range at once. Measure it.
 4. **The cache must not serve a dead epoch.** Clients that saw the restart as silence send `min_epoch = 0` and might get the old snapshot if the cache hasn't noticed the dropped session yet. The state machine recovers (newer epoch on the stream → snapshot again with `min_epoch`). Count how often this race happens instead of hiding it.
 5. `writer.write()` **never blocks.** It buffers in memory without limit until `await drain()`. Set `transport.set_write_buffer_limits(...)` on the recovery path so that backpressure actually reaches your code.
 6. **Loopback TCP buffers are megabytes.** A stuck recovery client blocks `drain()` only if the snapshot is larger than both kernel buffers plus the write-buffer high mark combined. The small buffers and the 1,000-level book are a deliberate scale-down; list them under threats to validity. They are not needed on the UDP stream.
@@ -471,8 +396,10 @@ With about 25 subscribers per subfleet process, all checkpointing at `seq % 100 
 12. **A stuck reader must *stop reading***, for example by waiting on an `asyncio.Event`. A task that busy-loops blocks its whole event loop, which is a different failure.
 13. **Subscriber receive buffers can overflow.** A garbage-collection pause in a subfleet can cause real kernel drops. That is why you count unplanned loss.
 14. **A running hash is only as good as its choke point.** If any code path changes a level without going through `set_level`, the hash describes the old book and the checker sees a match on a wrong book. Order doesn't matter (hash first or level first fails the same way); funnelling every change through one method does. `MappingProxyType` blocks accidental external writes through the public view, while the M0 test and the self-check catch any direct bypass on `_levels`.
-15. **Synchronized self-checks stall a process.** 25 books running a ~1 ms full recompute on the same tick block one event loop for ~25 ms, more than a tick. Stagger them by `sub_id` (§9 "M3: self-check stagger").
+15. **Synchronized self-checks stall a process.** 25 books running a ~1 ms full recompute on the same tick block one event loop for ~25 ms, more than a tick. Stagger them by `sub_id` ([M3 sheet](milestones/M3.md)).
 16. **Mixed time units silently disable invariants.** A TTL in seconds over a tick in milliseconds turns `max_gap > TTL / tick` into `max_gap > 0.2`. Every duration is integer nanoseconds with an `_ns` name (§5 "Parameters").
+17. **Two clocks, two jobs.** Wait on `time.monotonic_ns()` (it never jumps); label with `time.time_ns()` (comparable across processes). Never subtract one from the other.
+18. **A `try` wraps only the line whose failure it handles.** Anything else inside it has its errors silently reinterpreted (a bug in `step` counted as a garbage datagram, for example). One resource, one `try`/`finally`, opened right before it.
 
 ---
 
@@ -493,16 +420,16 @@ With about 25 subscribers per subfleet process, all checkpointing at `seq % 100 
 
 ## 14. Tests that stay green
 
-- **Unit**: book (incremental vs full hash, same-seed determinism, different-seed divergence, read-only view `TypeError`, a test that fails if anything other than `set_level` writes `_levels`, and out-of-range side, price and quantity leaving the book unchanged), generator (every diff has 1–10 distinct levels within distances 1 to `top`), codecs, histogram.
+- **Unit**: book (incremental vs full hash, same-seed determinism, different-seed divergence, read-only view `TypeError`, a test that fails if anything other than `set_level` writes `_levels`, and out-of-range side, price and quantity leaving the book unchanged), generator (every diff has 1–10 distinct levels within distances 1 to `top`), codecs, histogram, ring lookup, dropper.
 - **Config**: the defaults build; each broken invariant (`tick_ns` 0 and negative, `max_gap` at the limit, `ring_depth` one below `2 × max_gap`, `max_diff_entries` one over the datagram limit) raises `ConfigError` whose message names the rule. Test each rule at its exact boundary, and the value just inside it must build.
 - **`net`**: `read_frame` on a `StreamReader` fed one frame returns its payload; a bad length raises `WireError` before the payload is read; a connection closed mid-frame raises `asyncio.IncompleteReadError`.
 - **Publisher, fake transport** (any object with `sendto(data, addr)` that records calls; no sockets): seq goes 1, 2, 3; every datagram decodes with the right epoch, seq and `sched_ns`; replaying the decoded diffs onto a reference book seeded by a same-seed generator (`seed_book` first) gives `pub.book.hash`; one datagram per subscriber per tick; zero subscribers still ticks; checkpoints hold exactly the multiples of `checkpoint_interval`, each with the right hash; `tick` without a transport raises `RuntimeError`; `snapshot_frame()` decodes to `pub.book.levels` at `pub.seq`.
-- **Subscriber, scripted `step`** (no sockets): `Start` → one `SendSnapReq(0)` and SYNCING; diffs in SYNCING are stored, not applied; snapshot at S with pending S−1 … S+3 → `expected == S + 4`, LIVE, and the hash equals a book that applied the same diffs; a level missing from the snapshot does not survive the load; a LIVE duplicate is dropped and counted; a LIVE gap → `unplanned_gaps == 1`, `SendSnapReq`, SYNCING; `SessionClosed` → INIT; a level written straight into `_levels` is caught by the self-check.
+- **Subscriber, scripted `step`** (no sockets): `Start` → one `SendSnapReq(0)` and SYNCING; diffs in SYNCING are stored, not applied; snapshot at S with pending S−1 … S+3 → `expected == S + 4`, LIVE, and the hash equals a book that applied the same diffs; a level missing from the snapshot does not survive the load; a LIVE duplicate is dropped and counted; a LIVE gap → `gaps == 1` and, with `resend_enabled=False`, `SendSnapReq` and SYNCING; `SessionClosed` → INIT; a level written straight into `_levels` is caught by the self-check.
+- **Scripted state-machine cases** (M4+): gap → resend → LIVE; reorder that fills a hole; resend after the hole was already filled (ignored); GONE and timeout → one retry, then snapshot; a stale resend answer ignored; a hole wider than `max_gap` → snapshot; control session lost during RECOVERING; (M5) epoch change during RECOVERING, snapshot older than the buffered epoch, control session lost during SYNCING.
 - **Hypothesis property tests**: decoders, plus random event streams fed to `step()`. **Property:** with any interleaving of drop, reorder, dup, and resend, a subscriber that reaches LIVE has a hash equal to the publisher's at that seq.
-- **Scripted state-machine cases** (M4+): gap, dup, reorder that fills a hole, resend after the hole was already filled, epoch change during RECOVERING, GONE, timeout, snapshot older than the buffered epoch, control session lost during SYNCING.
 - **Cache**: merging of simultaneous requests, invalidation on session loss, `min_epoch` floor, broadcast with one stuck client.
-- **Integration over loopback**: M2's one publisher + one subscriber (`tests/test_m2_loopback.py`); later one publisher + 3 subscribers + cache.
+- **Integration over loopback**: M2's one publisher + one subscriber (`tests/test_m2_loopback.py`); M4's loss scenarios with the dropper; later one publisher + 3 subscribers + cache.
 - A harness smoke run (N = 1) before each commit.
 - `mypy --strict` or strict `pyright`; `@dataclass(slots=True)` for messages and state.
 
-**Async tests.** The repo has no `pytest-asyncio`. An async test is a plain `def` that calls `asyncio.run(main())`, and everything asyncio-related (`StreamReader`, servers, connections) is created **inside** `main`. On CPython 3.14, `asyncio.StreamReader()` created outside a running loop raises `RuntimeError: There is no current event loop`.
+**Async tests.** The repo has no `pytest-asyncio`. An async test is a plain `def` that calls `asyncio.run(main())`, and everything asyncio-related (`StreamReader`, servers, connections, Events) is created **inside** `main`. On CPython 3.14, `asyncio.StreamReader()` created outside a running loop raises `RuntimeError: There is no current event loop`.

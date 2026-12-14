@@ -1,5 +1,7 @@
 .venv/
 
+milestones/
+
 __pycache__/
 *.py[cod]
 

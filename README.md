@@ -11,7 +11,7 @@ A toy market-data feed, built to the spec in [GUIDE.md](GUIDE.md): unicast UDP d
 | M2: publisher + 1 subscriber over loopback | In progress: config, frame reader and publisher tick logic done and tested; subscriber state machine and sockets in progress |
 | M3 to M10: checker, retransmit, snapshots and epochs, snapshot cache, slow-reader isolation, divergence alert, harness, writeup | Not started |
 
-208 tests pass (`uv run pytest`), including Hypothesis property tests on every decoder; `ruff check .` and `mypy --strict feed/` are clean. Per-milestone detail is in [ARCHITECTURE.md](ARCHITECTURE.md).
+208 tests pass (`uv run pytest`), including Hypothesis property tests on every decoder; `ruff check .` and `mypy --strict feed/` are clean. Overview and milestone index: [ARCHITECTURE.md](ARCHITECTURE.md); one sheet per milestone in [milestones/](milestones/).
 
 ## Out of scope
 
